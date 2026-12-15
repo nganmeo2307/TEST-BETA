@@ -194,10 +194,11 @@ def auto_block_hwid(hwid, reason):
         pass
 
 def get_security_config():
-    """Đọc cấu hình MD5 PAK/Lua và cờ bảo mật từ settings/security (không giới hạn tên file)."""
+    """Đọc cấu hình tên+MD5 PAK/Lua và cờ bảo mật từ settings/security."""
     cfg = {
         "require_pak_hash": False,
         "valid_hashes": [],
+        "valid_pak_pairs": {},
         "require_lua_hash": False,
         "valid_lua_hashes": [],
         "auto_ban_crack": False,
@@ -211,9 +212,20 @@ def get_security_config():
             data = doc.to_dict() or {}
             v_hashes = [str(h).strip().lower() for h in data.get('valid_hashes', []) if h]
             l_hashes = [str(h).strip().lower() for h in data.get('valid_lua_hashes', []) if h]
+            raw_pairs = data.get('valid_pak_pairs') or {}
+            v_pairs = {}
+            if isinstance(raw_pairs, dict):
+                for pn, phs in raw_pairs.items():
+                    kname = str(pn or "").strip().replace("\\", "/").split("/")[-1].lower()
+                    if not kname:
+                        continue
+                    hl = [str(h).strip().lower() for h in (phs if isinstance(phs, (list, tuple, set)) else [phs]) if re.fullmatch(r'[0-9a-fA-F]{32}', str(h or "").strip())]
+                    if hl:
+                        v_pairs[kname] = hl
             cfg["valid_hashes"] = v_hashes
+            cfg["valid_pak_pairs"] = v_pairs
             cfg["valid_lua_hashes"] = l_hashes
-            cfg["require_pak_hash"] = bool(data.get('require_pak_hash', bool(v_hashes)))
+            cfg["require_pak_hash"] = bool(data.get('require_pak_hash', bool(v_hashes or v_pairs)))
             cfg["require_lua_hash"] = bool(data.get('require_lua_hash', bool(l_hashes)))
             cfg["auto_ban_crack"] = bool(data.get('auto_ban_crack', False))
             cfg["strict_ua_check"] = bool(data.get('strict_ua_check', True))
@@ -301,20 +313,33 @@ def _parse_pak_hashes(pak_hashes_str):
     return pairs
 
 def _check_pak_md5(sec_cfg, pak_md5, pak_name="", pak_hashes_str=""):
-    """Kiểm tra MD5 file PAK thuần theo hash whitelist (không gắn cứng tên file .pak)."""
+    """Kiểm tra Tên + MD5 file PAK (valid_pak_pairs) hoặc fallback MD5-only (valid_hashes)."""
     clean_md5 = str(pak_md5 or "").strip().lower()
+    clean_name = str(pak_name or "").strip().replace("\\", "/").split("/")[-1].lower()
     if not sec_cfg.get("require_pak_hash"):
         return True, clean_md5, ""
+    valid_pairs = sec_cfg.get("valid_pak_pairs") or {}
     valid_set = set(sec_cfg.get("valid_hashes") or [])
-    if not valid_set:
-        return False, "", "Server chưa cấu hình MD5 PAK (/addhash trên BOT)!"
+    if not valid_pairs and not valid_set:
+        return False, "", "Server chưa cấu hình Tên + MD5 PAK (gửi file .pak cho BOT)!"
 
     candidates = _parse_pak_hashes(pak_hashes_str)
     if re.fullmatch(r'[0-9a-f]{32}', clean_md5):
-        candidates.append(("", clean_md5))
+        candidates.append((clean_name, clean_md5))
 
     if not candidates:
-        return False, "", "Thiếu dữ liệu MD5 file PAK từ Game!"
+        return False, "", "Thiếu dữ liệu Tên + MD5 file PAK từ Game!"
+
+    if valid_pairs:
+        matched_name_wrong_hash = False
+        for cand_name, cand_hash in candidates:
+            if cand_name and cand_name in valid_pairs:
+                if cand_hash in valid_pairs[cand_name]:
+                    return True, cand_hash, ""
+                matched_name_wrong_hash = True
+        if matched_name_wrong_hash:
+            return False, "", "Sai MD5 của file PAK! File PAK đã bị sửa đổi hoặc không khớp bản trên Server."
+        return False, "", "Sai tên hoặc MD5 file PAK! File PAK đang chạy chưa được đăng ký trên Server."
 
     for _, cand_hash in candidates:
         if cand_hash in valid_set:
@@ -791,6 +816,8 @@ def _build_auth_ok(client_key, client_hwid, c_nonce, matched_md5, key_type, msg,
         "dl_token": f"{exp_ts}.{dl_sig}",
         "has_remote_script": bool(active_info),
         "active_script": active_id,
+        "script_inner_md5": (active_info or {}).get("inner_md5", ""),
+        "script_orig_md5": (active_info or {}).get("orig_md5", ""),
         "pak_tag": pak_tag,
         "md5_required": bool(sec_cfg.get("require_pak_hash"))
     })
@@ -816,6 +843,7 @@ def api_check_key():
         pak_md5 = _get_f('pak_md5')
         pak_name = _get_f('pak_name')
         pak_hashes = _get_f('pak_hashes')
+        script_name = _get_f('script_name')
         script_md5 = _get_f('script_md5')
         raw_md5 = _get_f('raw_md5')
         pre_dl = _get_f('pre_dl')
@@ -849,22 +877,31 @@ def api_check_key():
         if is_hwid_blocked(client_hwid):
             return jsonify({"status": False, "kick": True, "err": "ERR_BLOCK", "msg": "Thiết bị của bạn đã bị Admin chặn!"})
 
-        # --- 1.5 CHECK MD5 FILE PAK & SCRIPT LUA ---
+        # --- 1.5 CHECK TÊN + MD5 FILE PAK & SCRIPT LUA ---
         ok_pak, matched_md5, pak_err = _check_pak_md5(sec_cfg, pak_md5, pak_name, pak_hashes)
         if not ok_pak:
-            has_hashes = bool(sec_cfg.get("valid_hashes"))
-            if has_hashes:
+            has_hashes = bool(sec_cfg.get("valid_hashes") or sec_cfg.get("valid_pak_pairs"))
+            do_ban = bool(has_hashes and sec_cfg.get("auto_ban_crack"))
+            locked_key, banned_hwid = (False, False)
+            if do_ban:
                 locked_key, banned_hwid = _lock_key_and_ban_device(
-                    client_key, client_hwid, client_game_id, "Sai MD5 file PAK"
+                    client_key, client_hwid, client_game_id, "Sai Tên/MD5 file PAK"
                 )
+            if has_hashes:
                 send_admin_notify(
-                    f"🚫 *SAI MD5 FILE PAK* 🚫\n"
+                    f"🚫 *SAI TÊN / MD5 FILE PAK* 🚫\n"
                     f"🔑 *Key:* `{_safe_tg_val(client_key)}` {'🔒 ĐÃ KHÓA' if locked_key else ''}\n"
                     f"📱 *HWID:* `{_safe_tg_val(client_hwid)}` {'🚫 ĐÃ CHẶN' if banned_hwid else ''}\n"
                     f"📦 *PAK gửi lên:* `{_safe_tg_val(pak_name)}`\n"
-                    f"🧬 *MD5 gửi lên:* `{_safe_tg_val(pak_md5)}`"
+                    f"🧬 *MD5 gửi lên:* `{_safe_tg_val(pak_md5)}`\n"
+                    f"ℹ️ *Chi tiết:* {_safe_tg_val(pak_err)}"
                 )
-            return jsonify({"status": False, "kick": has_hashes, "err": "ERR_MD5", "msg": pak_err})
+            return jsonify({"status": False, "kick": do_ban, "err": "ERR_MD5", "msg": pak_err})
+
+        if script_name and sec_cfg.get("require_lua_hash"):
+            act_id, _ = _get_active_script_info()
+            if act_id and script_name.lower() != str(act_id).lower():
+                return jsonify({"status": False, "kick": False, "err": "ERR_LUA_NAME", "msg": f"Sai tên Script ({script_name} != {act_id})!"})
 
         if pre_dl != "1":
             ok_lua, lua_err = _check_lua_md5(sec_cfg, script_md5, raw_md5)
@@ -1033,6 +1070,7 @@ def api_download_vip_script():
         pak_md5 = _gf('pak_md5')
         pak_name = _gf('pak_name')
         pak_hashes = _gf('pak_hashes')
+        script_name = _gf('script_name')
         ts = _gf('ts')
         sig = _gf('sig')
 
@@ -1082,18 +1120,21 @@ def api_download_vip_script():
         sec_cfg = get_security_config()
         ok_pak, matched_md5, pak_err = _check_pak_md5(sec_cfg, pak_md5, pak_name, pak_hashes)
         if not ok_pak:
-            has_hashes = bool(sec_cfg.get("valid_hashes"))
+            has_hashes = bool(sec_cfg.get("valid_hashes") or sec_cfg.get("valid_pak_pairs"))
+            do_ban = bool(has_hashes and sec_cfg.get("auto_ban_crack"))
             locked_key, banned_hwid = (False, False)
-            if has_hashes:
+            if do_ban:
                 locked_key, banned_hwid = _lock_key_and_ban_device(
-                    client_key, client_hwid, client_game_id, "Sai MD5 file PAK (/download_vip_script)"
+                    client_key, client_hwid, client_game_id, "Sai Tên/MD5 file PAK (/download_vip_script)"
                 )
-            send_admin_notify(
-                f"🚫 *CHẶN TẢI SCRIPT DO SAI MD5 PAK* 🚫\n"
-                f"🔑 *Key:* `{_safe_tg_val(client_key)}` {'🔒 ĐÃ KHÓA' if locked_key else ''}\n"
-                f"📱 *HWID:* `{_safe_tg_val(client_hwid)}` {'🚫 ĐÃ CHẶN' if banned_hwid else ''}"
-            )
-            return jsonify({"status": False, "kick": has_hashes, "err": "ERR_MD5", "msg": pak_err}), 403
+            if has_hashes:
+                send_admin_notify(
+                    f"🚫 *CHẶN TẢI SCRIPT DO SAI TÊN / MD5 PAK* 🚫\n"
+                    f"🔑 *Key:* `{_safe_tg_val(client_key)}` {'🔒 ĐÃ KHÓA' if locked_key else ''}\n"
+                    f"📱 *HWID:* `{_safe_tg_val(client_hwid)}` {'🚫 ĐÃ CHẶN' if banned_hwid else ''}\n"
+                    f"📦 *PAK:* `{_safe_tg_val(pak_name)}` (`{_safe_tg_val(pak_md5)}`)"
+                )
+            return jsonify({"status": False, "kick": do_ban, "err": "ERR_MD5", "msg": pak_err}), 403
 
         ok_acc, _, acc_err = verify_vip_free_access(
             client_key, client_hwid, client_game_id, check_md5=False
@@ -1110,6 +1151,8 @@ def api_download_vip_script():
         active_id, active_info, inner_blob = _load_active_script_blob()
         if not inner_blob:
             return jsonify({"status": False, "msg": "Server chưa có Script active (/setscript trên BOT)!"}), 404
+        if script_name and active_id and script_name.lower() != str(active_id).lower():
+            return jsonify({"status": False, "kick": False, "err": "ERR_LUA_NAME", "msg": f"Sai tên Script ({script_name} != {active_id})!"}), 403
 
         # Mã hóa lớp ngoài bằng word-stream 32-bit + MAC 64-bit từ (key + hwid + pak_md5). Tuyệt đối không chứa key/hwid/md5.
         payload_b64 = ak_encrypt_transport_blob(
@@ -2087,21 +2130,16 @@ def clear_hash_cmd(m):
     if not check_root_admin(m.from_user.id):
         return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được cấu hình MD5!")
     if not db: return bot.reply_to(m, "❌ Lỗi DB.")
-    _sec_doc_ref().set({"valid_hashes": [], "pak_names": [], "require_pak_hash": False}, merge=True)
-    bot.reply_to(m, "🧹 Đã xóa toàn bộ MD5 PAK và tạm tắt check MD5 PAK.")
+    _sec_doc_ref().set({"valid_hashes": [], "valid_pak_pairs": {}, "pak_names": [], "require_pak_hash": False}, merge=True)
+    bot.reply_to(m, "🧹 Đã xóa toàn bộ Tên+MD5 PAK và tạm tắt check PAK.")
 
 @bot.message_handler(commands=['pakname', 'delpakname'])
 def pak_name_cmd(m):
     if not check_root_admin(m.from_user.id):
         return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được cấu hình!")
-    if db:
-        try:
-            _sec_doc_ref().set({"pak_names": []}, merge=True)
-        except Exception:
-            pass
     bot.reply_to(
         m,
-        "ℹ️ Server kiểm tra thuần theo *MD5* (`valid_hashes`), không gắn cứng hay giới hạn tên file `.pak` hoặc `.lua`!",
+        "ℹ️ Gửi thẳng file `.pak` (hoặc `/clearhash`) để quản lý danh sách *Tên + MD5* file PAK.",
         parse_mode="Markdown"
     )
 
@@ -2160,15 +2198,19 @@ def list_hash_cmd(m):
     if not check_root_admin(m.from_user.id):
         return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được xem cấu hình MD5!")
     cfg = get_security_config()
-    pak_list = "\n".join(f"  • `{h}`" for h in cfg["valid_hashes"]) or "  (Trống)"
+    pair_lines = []
+    for pname, phs in sorted((cfg.get("valid_pak_pairs") or {}).items()):
+        for ph in phs:
+            pair_lines.append(f"  • `{pname}` → `{ph}`")
+    pak_list = "\n".join(pair_lines) or "\n".join(f"  • `{h}`" for h in cfg["valid_hashes"]) or "  (Trống)"
     lua_list = "\n".join(f"  • `{h}`" for h in cfg["valid_lua_hashes"]) or "  (Trống)"
     msg = (
-        f"🛡 *CẤU HÌNH BẢO MẬT MD5 & UE4* 🛡\n"
-        f"• Check MD5 PAK: *{'BẬT' if cfg['require_pak_hash'] else 'TẮT'}* _(Check thuần MD5, không khóa tên file `.pak` • Sai MD5: Khóa Key + Chặn Thiết Bị)_\n"
-        f"• Danh sách MD5 PAK:\n{pak_list}\n\n"
-        f"• Check MD5 Lua: *{'BẬT' if cfg['require_lua_hash'] else 'TẮT'}* _(Không khóa tên file `.lua`)_\n"
+        f"🛡 *CẤU HÌNH BẢO MẬT TÊN + MD5 & UE4* 🛡\n"
+        f"• Check Tên+MD5 PAK: *{'BẬT' if cfg['require_pak_hash'] else 'TẮT'}*\n"
+        f"• Danh sách PAK:\n{pak_list}\n\n"
+        f"• Check Tên+MD5 Lua: *{'BẬT' if cfg['require_lua_hash'] else 'TẮT'}*\n"
         f"• Danh sách MD5 Lua:\n{lua_list}\n\n"
-        f"• Auto-Ban Crack (HMAC): *{'BẬT' if cfg['auto_ban_crack'] else 'TẮT'}*\n"
+        f"• Auto-Ban Crack (HMAC/MD5): *{'BẬT' if cfg['auto_ban_crack'] else 'TẮT'}*\n"
         f"• Check UE4 (Android+iOS): *{'BẬT' if cfg.get('strict_ua_check', True) else 'TẮT'}* _(Sai UE: Khóa Key + Chặn Thiết Bị)_"
     )
     bot.reply_to(m, msg, parse_mode="Markdown")
@@ -2235,14 +2277,21 @@ def handle_security_document(m):
         raw_bytes = bot.download_file(file_info.file_path)
         file_md5 = hashlib.md5(raw_bytes).hexdigest()
         if lower_name.endswith('.pak') and db:
+            pak_base = lower_name.replace('\\', '/').split('/')[-1]
+            cur_cfg = get_security_config()
+            pairs = dict(cur_cfg.get("valid_pak_pairs") or {})
+            lst = list(pairs.get(pak_base) or [])
+            if file_md5 not in lst:
+                lst.append(file_md5)
+            pairs[pak_base] = lst
             _sec_doc_ref().set({
                 "valid_hashes": firestore.ArrayUnion([file_md5]),
-                "pak_names": [],
+                "valid_pak_pairs": pairs,
                 "require_pak_hash": True
             }, merge=True)
             bot.reply_to(
                 m,
-                f"✅ Đã thêm MD5 file PAK vào whitelist!\n📦 File tham chiếu: `{_safe_tg_val(fname)}`\n🧬 MD5: `{file_md5}`\n_(Check thuần theo MD5, không khóa tên file `.pak`)_",
+                f"✅ Đã thêm Tên + MD5 file PAK vào whitelist!\n📦 Tên PAK: `{_safe_tg_val(fname)}`\n🧬 MD5: `{file_md5}`\n_(Bắt buộc khớp cả Tên file + MD5)_",
                 parse_mode="Markdown"
             )
             return
