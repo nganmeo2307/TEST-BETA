@@ -155,7 +155,7 @@ def get_key_document(client_key, game_id):
 
 # ================= BẢO MẬT HMAC & CHECK MD5 =================
 def _ak_hmac_hex(message_str):
-    """Tạo chữ ký HMAC-SHA256 hex khớp với client Lua V19."""
+    """Tạo chữ ký HMAC-SHA256 hex khớp với client Lua."""
     return hmac.new(
         AK_APP_SECRET.encode('utf-8'),
         str(message_str).encode('utf-8'),
@@ -194,11 +194,10 @@ def auto_block_hwid(hwid, reason):
         pass
 
 def get_security_config():
-    """Đọc cấu hình MD5 PAK/Lua và cờ bảo mật từ settings/security."""
+    """Đọc cấu hình MD5 PAK/Lua và cờ bảo mật từ settings/security (không giới hạn tên file)."""
     cfg = {
         "require_pak_hash": False,
         "valid_hashes": [],
-        "pak_names": [],
         "require_lua_hash": False,
         "valid_lua_hashes": [],
         "auto_ban_crack": False,
@@ -211,10 +210,8 @@ def get_security_config():
         if doc.exists:
             data = doc.to_dict() or {}
             v_hashes = [str(h).strip().lower() for h in data.get('valid_hashes', []) if h]
-            p_names = [str(n).strip() for n in data.get('pak_names', []) if n]
             l_hashes = [str(h).strip().lower() for h in data.get('valid_lua_hashes', []) if h]
             cfg["valid_hashes"] = v_hashes
-            cfg["pak_names"] = p_names
             cfg["valid_lua_hashes"] = l_hashes
             cfg["require_pak_hash"] = bool(data.get('require_pak_hash', bool(v_hashes)))
             cfg["require_lua_hash"] = bool(data.get('require_lua_hash', bool(l_hashes)))
@@ -304,7 +301,7 @@ def _parse_pak_hashes(pak_hashes_str):
     return pairs
 
 def _check_pak_md5(sec_cfg, pak_md5, pak_name="", pak_hashes_str=""):
-    """Kiểm tra MD5 file PAK theo cấu hình settings/security. Trả về (ok, matched_md5, err_msg)."""
+    """Kiểm tra MD5 file PAK thuần theo hash whitelist (không gắn cứng tên file .pak)."""
     clean_md5 = str(pak_md5 or "").strip().lower()
     if not sec_cfg.get("require_pak_hash"):
         return True, clean_md5, ""
@@ -312,25 +309,21 @@ def _check_pak_md5(sec_cfg, pak_md5, pak_name="", pak_hashes_str=""):
     if not valid_set:
         return False, "", "Server chưa cấu hình MD5 PAK (/addhash trên BOT)!"
 
-    req_names = [n.replace('\\', '/').split('/')[-1].lower() for n in (sec_cfg.get("pak_names") or []) if n]
     candidates = _parse_pak_hashes(pak_hashes_str)
-    fallback_name = str(pak_name or "").strip().replace('\\', '/').split('/')[-1].lower()
     if re.fullmatch(r'[0-9a-f]{32}', clean_md5):
-        candidates.append((fallback_name, clean_md5))
+        candidates.append(("", clean_md5))
 
     if not candidates:
         return False, "", "Thiếu dữ liệu MD5 file PAK từ Game!"
 
-    for cand_name, cand_hash in candidates:
-        if req_names and cand_name not in req_names:
-            continue
+    for _, cand_hash in candidates:
         if cand_hash in valid_set:
             return True, cand_hash, ""
 
     return False, "", "Sai MD5 file PAK! File PAK không hợp lệ hoặc đã bị sửa đổi."
 
 def _check_lua_md5(sec_cfg, script_md5, raw_md5=""):
-    """Kiểm tra MD5 bytecode/source script V19_ADD_SKIN nếu bật require_lua_hash (tự chấp nhận script do Admin up)."""
+    """Kiểm tra MD5 bytecode/source script Lua nếu bật require_lua_hash (tự chấp nhận script do Admin up, không gắn cứng tên file)."""
     if not sec_cfg.get("require_lua_hash"):
         return True, ""
     valid_set = set(sec_cfg.get("valid_lua_hashes") or [])
@@ -505,8 +498,21 @@ def _vip_inject_kdf(key_bytes, name_bytes):
         k[j] = ((k[j] + k[i]) * 0xE1D9) & 0xFFFFFFFF
     return k
 
-def _wrap_custom_fake_header(plain_bytes, key_str="NetUtil.OnTssRsp", name_str="V19_ADD_SKIN.lua"):
-    k = _vip_inject_kdf(key_str.encode('utf-8'), name_str.encode('utf-8'))
+_DEFAULT_WRAP_KW = (
+    0xB983E7FD, 0xEF897D00, 0x86C03139, 0xA6A15C3E,
+    0x1505A101, 0x49F864C7, 0xA239CAFC, 0x5366F4E7,
+)
+
+def _wrap_custom_fake_header(plain_bytes, key_str=None, name_str=None):
+    if key_str is not None and name_str is not None:
+        k = _vip_inject_kdf(str(key_str).encode('utf-8'), str(name_str).encode('utf-8'))
+    else:
+        env_k = os.getenv("VIP_WRAP_KEY_STR", "").strip()
+        env_n = os.getenv("VIP_WRAP_NAME_STR", "").strip()
+        if env_k and env_n:
+            k = _vip_inject_kdf(env_k.encode('utf-8'), env_n.encode('utf-8'))
+        else:
+            k = _DEFAULT_WRAP_KW
     return _arx32_encrypt_etm(plain_bytes, k[:4], k[4:8], _AK_FAKE_HDR, os.urandom(16))
 
 def _is_custom_fake_hdr_blob(raw_bytes):
@@ -709,8 +715,6 @@ def setup_user_menu(user_id):
             BotCommand("delhash", "Xóa MD5 file PAK"),
             BotCommand("listhash", "Xem cấu hình MD5 PAK & Lua"),
             BotCommand("clearhash", "Xóa toàn bộ MD5 PAK"),
-            BotCommand("pakname", "Đặt tên file PAK bắt buộc"),
-            BotCommand("delpakname", "Xóa tên file PAK bắt buộc"),
             BotCommand("togglepakcheck", "Bật/tắt check MD5 PAK"),
             BotCommand("addluahash", "Thêm MD5 Script Lua hợp lệ"),
             BotCommand("delluahash", "Xóa MD5 Script Lua"),
@@ -788,7 +792,6 @@ def _build_auth_ok(client_key, client_hwid, c_nonce, matched_md5, key_type, msg,
         "has_remote_script": bool(active_info),
         "active_script": active_id,
         "pak_tag": pak_tag,
-        "pak_names": ",".join(sec_cfg.get("pak_names") or []),
         "md5_required": bool(sec_cfg.get("require_pak_hash"))
     })
 
@@ -1229,13 +1232,11 @@ _VD: `/custom free LUAPAK 100 30d AKMOD-FREE`_
 ▪️ `/listadmin` : Xem danh sách Admin phụ đang hoạt động.
 
 *5️⃣ BẢO MẬT MD5 PAK & LUA (CHỈ ROOT)*
-▪️ `/addhash <md5>` : Thêm MD5 file `.pak` hợp lệ (tự bật check).
+▪️ `/addhash <md5>` : Thêm MD5 file `.pak` hợp lệ (tự bật check, không gắn cứng tên file).
 ▪️ `/delhash <md5>` : Xóa 1 MD5 `.pak`.
 ▪️ `/clearhash` : Xóa toàn bộ danh sách MD5 `.pak`.
-▪️ `/pakname <ten.pak>` : Khóa tên file `.pak` bắt buộc check MD5.
-▪️ `/delpakname <ten.pak>` : Xóa tên file `.pak` bắt buộc.
 ▪️ `/togglepakcheck` : Bật/tắt kiểm tra MD5 `.pak`.
-▪️ `/addluahash <md5>` : Thêm MD5 script `V19_ADD_SKIN` hợp lệ.
+▪️ `/addluahash <md5>` : Thêm MD5 script Lua hợp lệ (không gắn cứng tên file).
 ▪️ `/delluahash <md5>` : Xóa MD5 script Lua.
 ▪️ `/toggleluacheck` : Bật/tắt kiểm tra MD5 script Lua.
 ▪️ `/toggleautoban` : Bật/tắt tự động ban HWID khi sai HMAC/MD5.
@@ -2067,8 +2068,8 @@ def add_hash_cmd(m):
     hashes = _extract_md5_tokens(m.text)
     if not hashes:
         return bot.reply_to(m, "⚠️ Dùng: `/addhash <md5_32_ky_tu>` (hoặc gửi thẳng file `.pak` cho Bot)", parse_mode="Markdown")
-    _sec_doc_ref().set({"valid_hashes": firestore.ArrayUnion(hashes), "require_pak_hash": True}, merge=True)
-    bot.reply_to(m, f"✅ Đã thêm {len(hashes)} MD5 PAK và BẬT check MD5:\n" + "\n".join(f"- `{h}`" for h in hashes), parse_mode="Markdown")
+    _sec_doc_ref().set({"valid_hashes": firestore.ArrayUnion(hashes), "pak_names": [], "require_pak_hash": True}, merge=True)
+    bot.reply_to(m, f"✅ Đã thêm {len(hashes)} MD5 PAK và BẬT check MD5 (không giới hạn tên `.pak`):\n" + "\n".join(f"- `{h}`" for h in hashes), parse_mode="Markdown")
 
 @bot.message_handler(commands=['delhash'])
 def del_hash_cmd(m):
@@ -2086,30 +2087,26 @@ def clear_hash_cmd(m):
     if not check_root_admin(m.from_user.id):
         return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được cấu hình MD5!")
     if not db: return bot.reply_to(m, "❌ Lỗi DB.")
-    _sec_doc_ref().set({"valid_hashes": [], "require_pak_hash": False}, merge=True)
+    _sec_doc_ref().set({"valid_hashes": [], "pak_names": [], "require_pak_hash": False}, merge=True)
     bot.reply_to(m, "🧹 Đã xóa toàn bộ MD5 PAK và tạm tắt check MD5 PAK.")
 
-@bot.message_handler(commands=['pakname'])
+@bot.message_handler(commands=['pakname', 'delpakname'])
 def pak_name_cmd(m):
     if not check_root_admin(m.from_user.id):
         return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được cấu hình!")
-    if not db: return bot.reply_to(m, "❌ Lỗi DB.")
-    parts = [p.strip() for p in m.text.split()[1:] if p.strip()]
-    if not parts:
-        return bot.reply_to(m, "⚠️ Dùng: `/pakname <ten_file.pak>`", parse_mode="Markdown")
-    _sec_doc_ref().set({"pak_names": firestore.ArrayUnion(parts)}, merge=True)
-    bot.reply_to(m, f"📦 Đã thêm tên PAK bắt buộc: `{', '.join(parts)}`", parse_mode="Markdown")
+    if db:
+        try:
+            _sec_doc_ref().set({"pak_names": []}, merge=True)
+        except Exception:
+            pass
+    bot.reply_to(
+        m,
+        "ℹ️ Server kiểm tra thuần theo *MD5* (`valid_hashes`), không gắn cứng hay giới hạn tên file `.pak` hoặc `.lua`!",
+        parse_mode="Markdown"
+    )
 
-@bot.message_handler(commands=['delpakname'])
 def del_pak_name_cmd(m):
-    if not check_root_admin(m.from_user.id):
-        return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được cấu hình!")
-    if not db: return bot.reply_to(m, "❌ Lỗi DB.")
-    parts = [p.strip() for p in m.text.split()[1:] if p.strip()]
-    if not parts:
-        return bot.reply_to(m, "⚠️ Dùng: `/delpakname <ten_file.pak>`", parse_mode="Markdown")
-    _sec_doc_ref().set({"pak_names": firestore.ArrayRemove(parts)}, merge=True)
-    bot.reply_to(m, f"🗑 Đã xóa tên PAK: `{', '.join(parts)}`", parse_mode="Markdown")
+    return pak_name_cmd(m)
 
 @bot.message_handler(commands=['addluahash'])
 def add_lua_hash_cmd(m):
@@ -2164,14 +2161,12 @@ def list_hash_cmd(m):
         return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được xem cấu hình MD5!")
     cfg = get_security_config()
     pak_list = "\n".join(f"  • `{h}`" for h in cfg["valid_hashes"]) or "  (Trống)"
-    name_list = ", ".join(f"`{n}`" for n in cfg["pak_names"]) or "(Không giới hạn tên)"
     lua_list = "\n".join(f"  • `{h}`" for h in cfg["valid_lua_hashes"]) or "  (Trống)"
     msg = (
         f"🛡 *CẤU HÌNH BẢO MẬT MD5 & UE4* 🛡\n"
-        f"• Check MD5 PAK: *{'BẬT' if cfg['require_pak_hash'] else 'TẮT'}* _(Sai MD5: Khóa Key + Chặn Thiết Bị)_\n"
-        f"• Tên PAK bắt buộc: {name_list}\n"
+        f"• Check MD5 PAK: *{'BẬT' if cfg['require_pak_hash'] else 'TẮT'}* _(Check thuần MD5, không khóa tên file `.pak` • Sai MD5: Khóa Key + Chặn Thiết Bị)_\n"
         f"• Danh sách MD5 PAK:\n{pak_list}\n\n"
-        f"• Check MD5 Lua: *{'BẬT' if cfg['require_lua_hash'] else 'TẮT'}*\n"
+        f"• Check MD5 Lua: *{'BẬT' if cfg['require_lua_hash'] else 'TẮT'}* _(Không khóa tên file `.lua`)_\n"
         f"• Danh sách MD5 Lua:\n{lua_list}\n\n"
         f"• Auto-Ban Crack (HMAC): *{'BẬT' if cfg['auto_ban_crack'] else 'TẮT'}*\n"
         f"• Check UE4 (Android+iOS): *{'BẬT' if cfg.get('strict_ua_check', True) else 'TẮT'}* _(Sai UE: Khóa Key + Chặn Thiết Bị)_"
@@ -2242,12 +2237,12 @@ def handle_security_document(m):
         if lower_name.endswith('.pak') and db:
             _sec_doc_ref().set({
                 "valid_hashes": firestore.ArrayUnion([file_md5]),
-                "pak_names": firestore.ArrayUnion([fname]),
+                "pak_names": [],
                 "require_pak_hash": True
             }, merge=True)
             bot.reply_to(
                 m,
-                f"✅ Đã thêm file PAK vào whitelist MD5!\n📦 File: `{_safe_tg_val(fname)}`\n🧬 MD5: `{file_md5}`",
+                f"✅ Đã thêm MD5 file PAK vào whitelist!\n📦 File tham chiếu: `{_safe_tg_val(fname)}`\n🧬 MD5: `{file_md5}`\n_(Check thuần theo MD5, không khóa tên file `.pak`)_",
                 parse_mode="Markdown"
             )
             return
