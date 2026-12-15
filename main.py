@@ -202,7 +202,7 @@ def get_security_config():
         "require_lua_hash": False,
         "valid_lua_hashes": [],
         "auto_ban_crack": False,
-        "strict_ua_check": False
+        "strict_ua_check": True
     }
     if not db:
         return cfg
@@ -219,7 +219,7 @@ def get_security_config():
             cfg["require_pak_hash"] = bool(data.get('require_pak_hash', bool(v_hashes)))
             cfg["require_lua_hash"] = bool(data.get('require_lua_hash', bool(l_hashes)))
             cfg["auto_ban_crack"] = bool(data.get('auto_ban_crack', False))
-            cfg["strict_ua_check"] = bool(data.get('strict_ua_check', False))
+            cfg["strict_ua_check"] = bool(data.get('strict_ua_check', True))
     except Exception:
         pass
     return cfg
@@ -230,10 +230,35 @@ _UA_DUMP_RE = re.compile(
     r'selenium|playwright|puppeteer|okhttp|java/)',
     re.I
 )
-_UA_ALLOW_RE = re.compile(r'(akmod|shadowtrackerextra|ue4/|dalvik|cfnetwork)', re.I)
+_UE4_UA_RE = re.compile(
+    r'^game=ShadowTrackerExtra,\s*engine=UE4,\s*version=4\.18\.1-0\+\+\+UE4\+Release-4\.18,\s*platform=(IOS|Android)(?:\b|,|$)',
+    re.I
+)
 
-def _check_client_ua(req, sec_cfg, endpoint, client_key="", client_hwid=""):
-    """Chặn các tool Python/curl/CLI dump qua kiểm tra Header User-Agent."""
+def _lock_key_and_ban_device(client_key="", client_hwid="", game_id="luavip", reason="Vi phạm bảo mật"):
+    """Lập tức khóa key (is_locked=True) và chặn thiết bị (blocked_models) khi sai MD5 PAK hoặc sai UE."""
+    locked_key = False
+    banned_hwid = False
+    clean_hwid = str(client_hwid or "").strip()
+    clean_key = str(client_key or "").strip()
+    if clean_hwid and clean_hwid.upper() != "UNKNOWN":
+        auto_block_hwid(clean_hwid, reason)
+        banned_hwid = True
+    if db and clean_key:
+        try:
+            doc, real_id = _find_key_doc_any_game(clean_key, game_id)
+            if doc and real_id:
+                db.collection('keys').document(real_id).update({
+                    "is_locked": True,
+                    "lock_reason": reason
+                })
+                locked_key = True
+        except Exception:
+            pass
+    return locked_key, banned_hwid
+
+def _check_client_ua(req, sec_cfg, endpoint, client_key="", client_hwid="", game_id="luavip"):
+    """Chặn tool Python/CLI dump và kiểm tra chuẩn User-Agent UE4 (Android + iOS); sai UE lập tức khóa key + chặn thiết bị."""
     try:
         ua = str(req.headers.get("User-Agent") or "").strip()
     except Exception:
@@ -243,22 +268,24 @@ def _check_client_ua(req, sec_cfg, endpoint, client_key="", client_hwid=""):
         bad_reason = "Thiếu hoặc User-Agent rỗng"
     elif _UA_DUMP_RE.search(ua):
         bad_reason = f"Tool/Python UA bị cấm ({ua[:64]})"
-    elif sec_cfg.get("strict_ua_check") and not _UA_ALLOW_RE.search(ua):
-        bad_reason = f"UA không thuộc Client Game ({ua[:64]})"
+    elif sec_cfg.get("strict_ua_check", True) and not _UE4_UA_RE.match(ua):
+        bad_reason = f"Sai UE4 Game Header Android/IOS ({ua[:80]})"
 
     if not bad_reason:
         return True, None
 
-    if sec_cfg.get("auto_ban_crack") and client_hwid:
-        auto_block_hwid(client_hwid, "Hệ Thống (Python/Dump UA)")
+    locked_key, banned_hwid = _lock_key_and_ban_device(
+        client_key, client_hwid, game_id, f"Sai UE/UA ({endpoint})"
+    )
     send_admin_notify(
-        f"🚨 *CHẶN TOOL PYTHON DUMP (UA)* 🚨\n"
+        f"🚨 *CHẶN SAI UE / PYTHON DUMP (UA)* 🚨\n"
         f"🌐 *API:* `{_safe_tg_val(endpoint)}`\n"
         f"🕵️ *UA:* `{_safe_tg_val(ua)}`\n"
-        f"🔑 *Key:* `{_safe_tg_val(client_key)}`\n"
-        f"📱 *HWID:* `{_safe_tg_val(client_hwid)}`"
+        f"🔑 *Key:* `{_safe_tg_val(client_key)}` {'🔒 ĐÃ KHÓA' if locked_key else ''}\n"
+        f"📱 *HWID:* `{_safe_tg_val(client_hwid)}` {'🚫 ĐÃ CHẶN' if banned_hwid else ''}\n"
+        f"⚠️ *Chi tiết:* {_safe_tg_val(bad_reason)}"
     )
-    return False, (jsonify({"status": False, "kick": True, "err": "ERR_UA", "msg": "Truy cập bị từ chối (Invalid UA)!"}), 403)
+    return False, (jsonify({"status": False, "kick": True, "err": "ERR_UA", "msg": "Sai thiết bị UE4 hợp lệ! Key đã bị khóa & thiết bị đã bị chặn."}), 403)
 
 def _parse_pak_hashes(pak_hashes_str):
     """Parse chuỗi fn1=md5_1;fn2=md5_2 thành danh sách (basename_lower, md5_lower)."""
@@ -374,6 +401,8 @@ def verify_vip_free_access(client_key, client_hwid, game_id="luavip", check_md5=
         sec_cfg = get_security_config()
         ok_md5, _, md5_err = _check_pak_md5(sec_cfg, pak_md5, pak_name, pak_hashes_str)
         if not ok_md5:
+            if sec_cfg.get("valid_hashes"):
+                _lock_key_and_ban_device(client_key, client_hwid, game_id, "Sai MD5 file PAK")
             return False, None, md5_err
 
     return True, key_data, ""
@@ -791,7 +820,7 @@ def api_check_key():
 
         sec_cfg = get_security_config()
 
-        ok_ua, ua_err_resp = _check_client_ua(request, sec_cfg, "/check_vip_key", client_key, client_hwid)
+        ok_ua, ua_err_resp = _check_client_ua(request, sec_cfg, "/check_vip_key", client_key, client_hwid, client_game_id)
         if not ok_ua:
             return ua_err_resp
 
@@ -822,12 +851,13 @@ def api_check_key():
         if not ok_pak:
             has_hashes = bool(sec_cfg.get("valid_hashes"))
             if has_hashes:
-                if sec_cfg.get("auto_ban_crack") and client_hwid:
-                    auto_block_hwid(client_hwid, "Hệ Thống (Sai MD5 PAK)")
+                locked_key, banned_hwid = _lock_key_and_ban_device(
+                    client_key, client_hwid, client_game_id, "Sai MD5 file PAK"
+                )
                 send_admin_notify(
                     f"🚫 *SAI MD5 FILE PAK* 🚫\n"
-                    f"🔑 *Key:* `{_safe_tg_val(client_key)}`\n"
-                    f"📱 *HWID:* `{_safe_tg_val(client_hwid)}`\n"
+                    f"🔑 *Key:* `{_safe_tg_val(client_key)}` {'🔒 ĐÃ KHÓA' if locked_key else ''}\n"
+                    f"📱 *HWID:* `{_safe_tg_val(client_hwid)}` {'🚫 ĐÃ CHẶN' if banned_hwid else ''}\n"
                     f"📦 *PAK gửi lên:* `{_safe_tg_val(pak_name)}`\n"
                     f"🧬 *MD5 gửi lên:* `{_safe_tg_val(pak_md5)}`"
                 )
@@ -1004,7 +1034,7 @@ def api_download_vip_script():
         sig = _gf('sig')
 
         sec_cfg = get_security_config()
-        ok_ua, ua_err_resp = _check_client_ua(request, sec_cfg, "/download_vip_script", client_key, client_hwid)
+        ok_ua, ua_err_resp = _check_client_ua(request, sec_cfg, "/download_vip_script", client_key, client_hwid, client_game_id)
         if not ok_ua:
             return ua_err_resp
 
@@ -1049,12 +1079,18 @@ def api_download_vip_script():
         sec_cfg = get_security_config()
         ok_pak, matched_md5, pak_err = _check_pak_md5(sec_cfg, pak_md5, pak_name, pak_hashes)
         if not ok_pak:
+            has_hashes = bool(sec_cfg.get("valid_hashes"))
+            locked_key, banned_hwid = (False, False)
+            if has_hashes:
+                locked_key, banned_hwid = _lock_key_and_ban_device(
+                    client_key, client_hwid, client_game_id, "Sai MD5 file PAK (/download_vip_script)"
+                )
             send_admin_notify(
                 f"🚫 *CHẶN TẢI SCRIPT DO SAI MD5 PAK* 🚫\n"
-                f"🔑 *Key:* `{_safe_tg_val(client_key)}`\n"
-                f"📱 *HWID:* `{_safe_tg_val(client_hwid)}`"
+                f"🔑 *Key:* `{_safe_tg_val(client_key)}` {'🔒 ĐÃ KHÓA' if locked_key else ''}\n"
+                f"📱 *HWID:* `{_safe_tg_val(client_hwid)}` {'🚫 ĐÃ CHẶN' if banned_hwid else ''}"
             )
-            return jsonify({"status": False, "kick": bool(sec_cfg.get("valid_hashes")), "err": "ERR_MD5", "msg": pak_err}), 403
+            return jsonify({"status": False, "kick": has_hashes, "err": "ERR_MD5", "msg": pak_err}), 403
 
         ok_acc, _, acc_err = verify_vip_free_access(
             client_key, client_hwid, client_game_id, check_md5=False
@@ -2120,7 +2156,7 @@ def toggle_auto_ban_cmd(m):
 
 @bot.message_handler(commands=['toggleuacheck'])
 def toggle_ua_check_cmd(m):
-    _toggle_sec_flag(m, "strict_ua_check", "Strict Game User-Agent (luôn chặn Python/curl UA)")
+    _toggle_sec_flag(m, "strict_ua_check", "Check UE4 Android+iOS User-Agent (luôn chặn Python/curl UA)")
 
 @bot.message_handler(commands=['listhash'])
 def list_hash_cmd(m):
@@ -2131,14 +2167,14 @@ def list_hash_cmd(m):
     name_list = ", ".join(f"`{n}`" for n in cfg["pak_names"]) or "(Không giới hạn tên)"
     lua_list = "\n".join(f"  • `{h}`" for h in cfg["valid_lua_hashes"]) or "  (Trống)"
     msg = (
-        f"🛡 *CẤU HÌNH BẢO MẬT MD5* 🛡\n"
-        f"• Check MD5 PAK: *{'BẬT' if cfg['require_pak_hash'] else 'TẮT'}*\n"
+        f"🛡 *CẤU HÌNH BẢO MẬT MD5 & UE4* 🛡\n"
+        f"• Check MD5 PAK: *{'BẬT' if cfg['require_pak_hash'] else 'TẮT'}* _(Sai MD5: Khóa Key + Chặn Thiết Bị)_\n"
         f"• Tên PAK bắt buộc: {name_list}\n"
         f"• Danh sách MD5 PAK:\n{pak_list}\n\n"
         f"• Check MD5 Lua: *{'BẬT' if cfg['require_lua_hash'] else 'TẮT'}*\n"
         f"• Danh sách MD5 Lua:\n{lua_list}\n\n"
-        f"• Auto-Ban Crack: *{'BẬT' if cfg['auto_ban_crack'] else 'TẮT'}*\n"
-        f"• Anti-Python UA: *LUÔN BẬT* (Strict Game UA: *{'BẬT' if cfg.get('strict_ua_check') else 'TẮT'}*)"
+        f"• Auto-Ban Crack (HMAC): *{'BẬT' if cfg['auto_ban_crack'] else 'TẮT'}*\n"
+        f"• Check UE4 (Android+iOS): *{'BẬT' if cfg.get('strict_ua_check', True) else 'TẮT'}* _(Sai UE: Khóa Key + Chặn Thiết Bị)_"
     )
     bot.reply_to(m, msg, parse_mode="Markdown")
 
@@ -2285,7 +2321,7 @@ def send_top1():
     sig = request.form.get('sig', '').strip()
 
     sec_cfg = get_security_config()
-    ok_ua, ua_err_resp = _check_client_ua(request, sec_cfg, "/send_feedback", vip_key, hwid)
+    ok_ua, ua_err_resp = _check_client_ua(request, sec_cfg, "/send_feedback", vip_key, hwid, game_id)
     if not ok_ua:
         return ua_err_resp
 
@@ -2440,7 +2476,7 @@ def match_radar():
     sig = request.form.get('sig', '').strip()
 
     sec_cfg = get_security_config()
-    ok_ua, ua_err_resp = _check_client_ua(request, sec_cfg, "/match_radar", vip_key, hwid)
+    ok_ua, ua_err_resp = _check_client_ua(request, sec_cfg, "/match_radar", vip_key, hwid, game_id)
     if not ok_ua:
         return ua_err_resp
 
