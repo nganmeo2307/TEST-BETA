@@ -11,10 +11,7 @@ import requests
 import base64
 import io
 import re
-import hashlib
-import hmac
-import struct
-from flask import Flask, request, jsonify, redirect, Response
+from flask import Flask, request, jsonify, redirect
 import firebase_admin
 from firebase_admin import credentials, firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
@@ -26,8 +23,6 @@ ADMIN_ID = os.getenv("ADMIN_ID")
 SERVER_URL = os.getenv("SERVER_URL")
 FIREBASE_CONFIG = os.getenv("FIREBASE_JSON")
 FEEDBACK_CHAT_ID = os.getenv("FEEDBACK_CHAT_ID")
-AK_APP_SECRET = os.getenv("AK_APP_SECRET", "AKMOD48_SHIELD_2026_HMAC_9F3A7C1E")
-SCRIPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts_store")
 
 # API Key Link4m
 LINK4M_API_KEY = os.getenv("LINK4M_API_KEY")
@@ -153,546 +148,126 @@ def get_key_document(client_key, game_id):
         pass
     return None, None
 
-# ================= BẢO MẬT HMAC & CHECK MD5 =================
-def _ak_hmac_hex(message_str):
-    """Tạo chữ ký HMAC-SHA256 hex khớp với client Lua."""
-    return hmac.new(
-        AK_APP_SECRET.encode('utf-8'),
-        str(message_str).encode('utf-8'),
-        hashlib.sha256
-    ).hexdigest()
+RADAR_AUTH_CACHE = {}
+RADAR_AUTH_LOCK = threading.Lock()
+RADAR_CACHE_TTL = 45.0
 
-def _safe_tg_val(val):
-    return str(val or "").replace("`", "'")
+def _ak_rotl32(x, n):
+    x &= 0xFFFFFFFF
+    return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
 
-def is_hwid_blocked(hwid):
-    """Kiểm tra HWID có nằm trong blocked_models hoặc settings/blacklist hay không."""
-    if not db or not hwid:
-        return False
+def ak_sign(tag, nonce, key, hwid, extra=""):
+    """Shared 64-bit keyed PRF synchronized identically with Lua 5.3 client."""
+    s0 = 0x7A93E1B5
+    s1 = 0xC42D681F
+    s2 = 0x91B74E3A
+    s3 = 0x5D82A049
+    msg = f"{tag}|{nonce}|{key}|{hwid}|{extra}".encode("utf-8", "replace")
+    n = len(msg)
+    for i, b in enumerate(msg):
+        idx = i + 1
+        m = i & 3
+        if m == 0:
+            s0 = (s0 ^ ((b * 0x9E37 + idx * 0x85EB) & 0xFFFFFFFF)) & 0xFFFFFFFF
+            s0 = (_ak_rotl32(s0, 7) + s1) & 0xFFFFFFFF
+        elif m == 1:
+            s1 = (s1 ^ ((b * 0xC2B3 + idx * 0x27D4) & 0xFFFFFFFF)) & 0xFFFFFFFF
+            s1 = (_ak_rotl32(s1, 11) + s2) & 0xFFFFFFFF
+        elif m == 2:
+            s2 = (s2 ^ ((b * 0x1656 + idx * 0x7F4A) & 0xFFFFFFFF)) & 0xFFFFFFFF
+            s2 = (_ak_rotl32(s2, 13) + s3) & 0xFFFFFFFF
+        else:
+            s3 = (s3 ^ ((b * 0x85EB + idx * 0xC2B3) & 0xFFFFFFFF)) & 0xFFFFFFFF
+            s3 = (_ak_rotl32(s3, 17) + s0) & 0xFFFFFFFF
+        if (idx & 7) == 0:
+            s0 = (s0 ^ s2) & 0xFFFFFFFF
+            s1 = (s1 + s3) & 0xFFFFFFFF
+    s0 = (s0 ^ n) & 0xFFFFFFFF
+    s1 = (s1 ^ ((n * 0x9E3779B9) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    for _ in range(12):
+        s0 = (_ak_rotl32(s0 + s1, 9) ^ s2) & 0xFFFFFFFF
+        s1 = (_ak_rotl32(s1 + s2, 13) ^ s3) & 0xFFFFFFFF
+        s2 = (_ak_rotl32(s2 + s3, 17) ^ s0) & 0xFFFFFFFF
+        s3 = (_ak_rotl32(s3 + s0, 21) ^ s1) & 0xFFFFFFFF
+    w0 = (s0 ^ s2) & 0xFFFFFFFF
+    w1 = (s1 ^ s3) & 0xFFFFFFFF
+    return f"{w0:08x}{w1:08x}"
+
+def verify_client_key_hwid(client_key, client_hwid, client_game_id="luavip", use_cache=True):
+    """Kiểm tra chặt chẽ Key + HWID + trạng thái khóa/hết hạn + blacklist. Trả về (ok, msg, kick)."""
+    if not client_key or not client_hwid or client_hwid.upper() == "UNKNOWN":
+        return False, "Thiếu KEY hoặc HWID!", True
+    if not db:
+        return False, "Lỗi Server Database", False
+
+    cache_k = (client_key, client_hwid, client_game_id or "luavip")
+    now_ts = time.time()
+    if use_cache:
+        with RADAR_AUTH_LOCK:
+            cached = RADAR_AUTH_CACHE.get(cache_k)
+            if cached and (now_ts - cached[0]) < RADAR_CACHE_TTL:
+                return cached[1], cached[2], cached[3]
+
     try:
-        if db.collection('blocked_models').document(hwid).get().exists:
-            return True
+        if db.collection('blocked_models').document(client_hwid).get().exists:
+            return False, "Thiết bị của bạn đã bị Admin chặn!", True
         blacklist_doc = db.collection('settings').document('blacklist').get()
         if blacklist_doc.exists:
-            if hwid in blacklist_doc.to_dict().get('models', []):
-                return True
-    except Exception:
-        pass
-    return False
-
-def auto_block_hwid(hwid, reason):
-    """Tự động đưa HWID vi phạm vào blocked_models (nếu có hwid)."""
-    if not db or not hwid:
-        return
-    try:
-        db.collection('blocked_models').document(hwid).set({
-            "creator_id": "AUTO_BAN",
-            "creator": reason,
-            "created_at": firestore.SERVER_TIMESTAMP
-        })
+            blocked_models = blacklist_doc.to_dict().get('models', [])
+            if client_hwid in blocked_models:
+                return False, "Thiết bị của bạn đã bị Admin chặn!", True
     except Exception:
         pass
 
-def get_security_config():
-    """Đọc cấu hình tên+MD5 PAK/Lua và cờ bảo mật từ settings/security."""
-    cfg = {
-        "require_pak_hash": False,
-        "valid_hashes": [],
-        "valid_pak_pairs": {},
-        "require_lua_hash": False,
-        "valid_lua_hashes": [],
-        "auto_ban_crack": False,
-        "strict_ua_check": True
-    }
-    if not db:
-        return cfg
-    try:
-        doc = db.collection('settings').document('security').get()
-        if doc.exists:
-            data = doc.to_dict() or {}
-            v_hashes = [str(h).strip().lower() for h in data.get('valid_hashes', []) if h]
-            l_hashes = [str(h).strip().lower() for h in data.get('valid_lua_hashes', []) if h]
-            raw_pairs = data.get('valid_pak_pairs') or {}
-            v_pairs = {}
-            if isinstance(raw_pairs, dict):
-                for pn, phs in raw_pairs.items():
-                    kname = str(pn or "").strip().replace("\\", "/").split("/")[-1].lower()
-                    if not kname:
-                        continue
-                    hl = [str(h).strip().lower() for h in (phs if isinstance(phs, (list, tuple, set)) else [phs]) if re.fullmatch(r'[0-9a-fA-F]{32}', str(h or "").strip())]
-                    if hl:
-                        v_pairs[kname] = hl
-            cfg["valid_hashes"] = v_hashes
-            cfg["valid_pak_pairs"] = v_pairs
-            cfg["valid_lua_hashes"] = l_hashes
-            cfg["require_pak_hash"] = bool(data.get('require_pak_hash', bool(v_hashes or v_pairs)))
-            cfg["require_lua_hash"] = bool(data.get('require_lua_hash', bool(l_hashes)))
-            cfg["auto_ban_crack"] = bool(data.get('auto_ban_crack', False))
-            cfg["strict_ua_check"] = bool(data.get('strict_ua_check', True))
-    except Exception:
-        pass
-    return cfg
-
-_UA_DUMP_RE = re.compile(
-    r'(python|requests|urllib|aiohttp|httpx|pycurl|curl|wget|httpie|postman|insomnia|'
-    r'go-http-client|scrapy|axios|node-fetch|undici|powershell|libwww|lwp-|mechanize|'
-    r'selenium|playwright|puppeteer|okhttp|java/)',
-    re.I
-)
-_UE4_UA_RE = re.compile(
-    r'^game=ShadowTrackerExtra,\s*engine=UE4,\s*version=4\.18\.1-0\+\+\+UE4\+Release-4\.18,\s*platform=(IOS|Android)(?:\b|,|$)',
-    re.I
-)
-
-def _lock_key_and_ban_device(client_key="", client_hwid="", game_id="luavip", reason="Vi phạm bảo mật"):
-    """Lập tức khóa key (is_locked=True) và chặn thiết bị (blocked_models) khi sai MD5 PAK hoặc sai UE."""
-    locked_key = False
-    banned_hwid = False
-    clean_hwid = str(client_hwid or "").strip()
-    clean_key = str(client_key or "").strip()
-    if clean_hwid and clean_hwid.upper() != "UNKNOWN":
-        auto_block_hwid(clean_hwid, reason)
-        banned_hwid = True
-    if db and clean_key:
-        try:
-            doc, real_id = _find_key_doc_any_game(clean_key, game_id)
-            if doc and real_id:
-                db.collection('keys').document(real_id).update({
-                    "is_locked": True,
-                    "lock_reason": reason
-                })
-                locked_key = True
-        except Exception:
-            pass
-    return locked_key, banned_hwid
-
-def _check_client_ua(req, sec_cfg, endpoint, client_key="", client_hwid="", game_id="luavip"):
-    """Chặn tool Python/CLI dump và kiểm tra chuẩn User-Agent UE4 (Android + iOS); sai UE lập tức khóa key + chặn thiết bị."""
-    try:
-        ua = str(req.headers.get("User-Agent") or "").strip()
-    except Exception:
-        ua = ""
-    bad_reason = ""
-    if not ua or len(ua) < 8:
-        bad_reason = "Thiếu hoặc User-Agent rỗng"
-    elif _UA_DUMP_RE.search(ua):
-        bad_reason = f"Tool/Python UA bị cấm ({ua[:64]})"
-    elif sec_cfg.get("strict_ua_check", True) and not _UE4_UA_RE.match(ua):
-        bad_reason = f"Sai UE4 Game Header Android/IOS ({ua[:80]})"
-
-    if not bad_reason:
-        return True, None
-
-    locked_key, banned_hwid = _lock_key_and_ban_device(
-        client_key, client_hwid, game_id, f"Sai UE/UA ({endpoint})"
-    )
-    send_admin_notify(
-        f"🚨 *CHẶN SAI UE / PYTHON DUMP (UA)* 🚨\n"
-        f"🌐 *API:* `{_safe_tg_val(endpoint)}`\n"
-        f"🕵️ *UA:* `{_safe_tg_val(ua)}`\n"
-        f"🔑 *Key:* `{_safe_tg_val(client_key)}` {'🔒 ĐÃ KHÓA' if locked_key else ''}\n"
-        f"📱 *HWID:* `{_safe_tg_val(client_hwid)}` {'🚫 ĐÃ CHẶN' if banned_hwid else ''}\n"
-        f"⚠️ *Chi tiết:* {_safe_tg_val(bad_reason)}"
-    )
-    return False, (jsonify({"status": False, "kick": True, "err": "ERR_UA", "msg": "Sai thiết bị UE4 hợp lệ! Key đã bị khóa & thiết bị đã bị chặn."}), 403)
-
-def _parse_pak_hashes(pak_hashes_str):
-    """Parse chuỗi fn1=md5_1;fn2=md5_2 thành danh sách (basename_lower, md5_lower)."""
-    pairs = []
-    if not pak_hashes_str:
-        return pairs
-    for item in str(pak_hashes_str).split(';'):
-        item = item.strip()
-        if '=' not in item:
-            continue
-        fname, hval = item.split('=', 1)
-        fname_base = fname.strip().replace('\\', '/').split('/')[-1].lower()
-        h_clean = hval.strip().lower()
-        if re.fullmatch(r'[0-9a-f]{32}', h_clean):
-            pairs.append((fname_base, h_clean))
-    return pairs
-
-def _check_pak_md5(sec_cfg, pak_md5, pak_name="", pak_hashes_str=""):
-    """Kiểm tra Tên + MD5 file PAK (valid_pak_pairs) hoặc fallback MD5-only (valid_hashes)."""
-    clean_md5 = str(pak_md5 or "").strip().lower()
-    clean_name = str(pak_name or "").strip().replace("\\", "/").split("/")[-1].lower()
-    if not sec_cfg.get("require_pak_hash"):
-        return True, clean_md5, ""
-    valid_pairs = sec_cfg.get("valid_pak_pairs") or {}
-    valid_set = set(sec_cfg.get("valid_hashes") or [])
-    if not valid_pairs and not valid_set:
-        return False, "", "Server chưa cấu hình Tên + MD5 PAK (gửi file .pak cho BOT)!"
-
-    candidates = _parse_pak_hashes(pak_hashes_str)
-    if re.fullmatch(r'[0-9a-f]{32}', clean_md5):
-        candidates.append((clean_name, clean_md5))
-
-    if not candidates:
-        return False, "", "Thiếu dữ liệu Tên + MD5 file PAK từ Game!"
-
-    if valid_pairs:
-        matched_name_wrong_hash = False
-        for cand_name, cand_hash in candidates:
-            if cand_name and cand_name in valid_pairs:
-                if cand_hash in valid_pairs[cand_name]:
-                    return True, cand_hash, ""
-                matched_name_wrong_hash = True
-        if matched_name_wrong_hash:
-            return False, "", "Sai MD5 của file PAK! File PAK đã bị sửa đổi hoặc không khớp bản trên Server."
-        return False, "", "Sai tên hoặc MD5 file PAK! File PAK đang chạy chưa được đăng ký trên Server."
-
-    for _, cand_hash in candidates:
-        if cand_hash in valid_set:
-            return True, cand_hash, ""
-
-    return False, "", "Sai MD5 file PAK! File PAK không hợp lệ hoặc đã bị sửa đổi."
-
-def _check_lua_md5(sec_cfg, script_md5, raw_md5=""):
-    """Kiểm tra MD5 bytecode/source script Lua nếu bật require_lua_hash (tự chấp nhận script do Admin up, không gắn cứng tên file)."""
-    if not sec_cfg.get("require_lua_hash"):
-        return True, ""
-    valid_set = set(sec_cfg.get("valid_lua_hashes") or [])
-    try:
-        smeta = _get_scripts_meta()
-        for info in (smeta.get("scripts") or {}).values():
-            if info.get("orig_md5"): valid_set.add(info["orig_md5"].lower())
-            if info.get("inner_md5"): valid_set.add(info["inner_md5"].lower())
-    except Exception:
-        pass
-    if not valid_set:
-        return False, "Server chưa cấu hình MD5 Script (/addluahash trên BOT)!"
-    s_clean = str(script_md5 or "").strip().lower()
-    r_clean = str(raw_md5 or "").strip().lower()
-    if (s_clean and s_clean in valid_set) or (r_clean and r_clean in valid_set):
-        return True, ""
-    return False, "Sai MD5 Script Lua! Phát hiện file script đã bị sửa đổi."
-
-def _find_key_doc_any_game(client_key, game_id="luavip"):
-    """Tìm key theo game_id ưu tiên, fallback sang luapak/luavip để tương thích mọi tiền tố key."""
-    tried = []
-    for gid in (game_id, "luapak", "luavip"):
-        g_norm = str(gid or "").strip().lower()
-        if g_norm in tried:
-            continue
-        tried.append(g_norm)
-        doc, real_id = get_key_document(client_key, g_norm)
-        if doc:
-            return doc, real_id
-    return None, None
-
-def verify_vip_free_access(client_key, client_hwid, game_id="luavip", check_md5=True, pak_md5="", pak_name="", pak_hashes_str=""):
-    """Xác thực dùng chung cho /match_radar và /send_feedback: HWID block, key tồn tại/hạn/khóa, khớp HWID, MD5 PAK."""
-    if not db:
-        return False, None, "Lỗi DB"
-    if not client_key or not client_hwid:
-        return False, None, "Thiếu Key hoặc HWID!"
-    if is_hwid_blocked(client_hwid):
-        return False, None, "Thiết bị đã bị Admin chặn!"
-
-    doc, _ = _find_key_doc_any_game(client_key, game_id)
+    doc, _ = get_key_document(client_key, client_game_id)
     if not doc:
-        return False, None, "Key không tồn tại!"
+        with RADAR_AUTH_LOCK:
+            RADAR_AUTH_CACHE.pop(cache_k, None)
+        return False, "Key không tồn tại!", True
 
     key_data = doc.to_dict() or {}
+    key_game_id = key_data.get('game_id', 'all').lower()
+    if key_game_id != 'all' and client_game_id and key_game_id != client_game_id:
+        return False, "Sai Game ID cho Key!", True
+
     if key_data.get('is_locked', False) is True:
-        return False, None, "Key đã bị khóa!"
+        with RADAR_AUTH_LOCK:
+            RADAR_AUTH_CACHE.pop(cache_k, None)
+        return False, "Key này đã bị khóa vĩnh viễn!", True
 
     expiry_str = key_data.get('expiry')
     if not expiry_str:
-        return False, None, "Key chưa được kích hoạt!"
+        return False, "Key chưa được kích hoạt!", True
+
     try:
         expiry_dt = datetime.datetime.strptime(expiry_str, "%Y-%m-%d %H:%M:%S")
         if get_vn_now() > expiry_dt:
-            return False, None, "Key đã hết hạn!"
+            with RADAR_AUTH_LOCK:
+                RADAR_AUTH_CACHE.pop(cache_k, None)
+            return False, "Key đã hết hạn!", True
     except Exception:
-        return False, None, "Lỗi định dạng hạn Key!"
+        return False, "Lỗi định dạng hạn Key!", True
 
-    if key_data.get('type') == 'vip':
-        stored_hwid = key_data.get('hwid')
-        if not stored_hwid or stored_hwid != client_hwid:
-            return False, None, "Sai thiết bị (HWID không khớp Key VIP)!"
-    else:
+    ktype = key_data.get('type')
+    if ktype == 'vip':
+        if not key_data.get('hwid') or key_data.get('hwid') != client_hwid:
+            with RADAR_AUTH_LOCK:
+                RADAR_AUTH_CACHE.pop(cache_k, None)
+            return False, "Sai thiết bị (HWID không khớp)!", True
+    elif ktype == 'free':
         if client_hwid not in key_data.get('hwids', []):
-            return False, None, "Thiết bị chưa kích hoạt Key FREE!"
-
-    if check_md5:
-        sec_cfg = get_security_config()
-        ok_md5, _, md5_err = _check_pak_md5(sec_cfg, pak_md5, pak_name, pak_hashes_str)
-        if not ok_md5:
-            if sec_cfg.get("valid_hashes"):
-                _lock_key_and_ban_device(client_key, client_hwid, game_id, "Sai MD5 file PAK")
-            return False, None, md5_err
-
-    return True, key_data, ""
-
-# ================= MÃ HÓA WORD-STREAM 32-BIT + MAC 64-BIT & KHO SCRIPT =================
-_AK_FAKE_HDR = bytes.fromhex(
-    "1B4C7561530019930D0A1A0A0404040808785600000000000000000000002877"
-    "40010000000000000000000001BDB8CC00002C00000052EEF210122EF310412E"
-    "AE5C126EF3105F00AE5C1E0005A11E408EA512CFF005524F9B05A40E00022B4E"
-    "00005C0E8000920EF105D20EF101D8CE0E00124FF105524F2005928FF105E40E"
-    "00026B4E00009C0E8000D2CEF105120FF201180F0F00520FF205924FF205D28F"
-    "F205240F0002AB4E0000DC0E800012CFF20552CFF201584F0F00920FF305D24F"
-    "F3051290F305640F0002EB4E00001C0F800052CFF30592CFF301988F0F00D20F"
-    "F40512D052045250"
-)
-
-def _rotl32(x, n):
-    x &= 0xFFFFFFFF
-    return ((x << n) & 0xFFFFFFFF) | (x >> (32 - n))
-
-def _arx32_encrypt_etm(plain_bytes, kw_enc, kw_mac, hdr_bytes, nonce16):
-    """Engine ARX word-stream 32-bit + Encrypt-then-MAC 64-bit dung chung cho lop custom va lop transport."""
-    n0, n1, n2, n3 = struct.unpack('<4I', nonce16)
-    s0 = (kw_enc[0] ^ n0 ^ 0xA5A55A5A) & 0xFFFFFFFF
-    s1 = (kw_enc[1] ^ n1 ^ 0x3C6EF372) & 0xFFFFFFFF
-    s2 = (kw_enc[2] ^ n2 ^ 0xBB67AE85) & 0xFFFFFFFF
-    s3 = (kw_enc[3] ^ n3 ^ 0x510E527F) & 0xFFFFFFFF
-    for _ in range(8):
-        s0 = (s0 + _rotl32(s1, 7) + 0x9E3779B9) & 0xFFFFFFFF
-        s1 = (s1 ^ _rotl32(s0, 21)) & 0xFFFFFFFF
-        s2 = (s2 + _rotl32(s3, 13) + s0) & 0xFFFFFFFF
-        s3 = (s3 ^ _rotl32(s2, 5)) & 0xFFFFFFFF
-
-    m0 = (kw_mac[0] ^ n0 ^ n2 ^ 0x9B05688C) & 0xFFFFFFFF
-    m1 = (kw_mac[1] ^ n1 ^ n3 ^ 0x1F83D9AB) & 0xFFFFFFFF
-    mk0 = ((kw_mac[2] ^ n3) & 0xFFFF) | 0x8001
-    mk1 = ((kw_mac[3] ^ n2) & 0xFFFF) | 0xA001
-
-    hdr_words = len(hdr_bytes) // 4
-    for hw in struct.unpack(f'<{hdr_words}I', hdr_bytes):
-        m0 = ((m0 ^ hw) * mk0 + _rotl32(m1, 13)) & 0xFFFFFFFF
-        m1 = ((m1 ^ _rotl32(hw, 7)) * mk1 + m0) & 0xFFFFFFFF
-
-    pt_len = len(plain_bytes)
-    ct = bytearray(pt_len)
-    full_words = pt_len // 4
-    for wi in range(full_words):
-        s0 = (s0 + _rotl32(s1, 7) + 0x9E3779B9) & 0xFFFFFFFF
-        s1 = (s1 ^ _rotl32(s0, 21)) & 0xFFFFFFFF
-        s2 = (s2 + _rotl32(s3, 13) + s0) & 0xFFFFFFFF
-        s3 = (s3 ^ _rotl32(s2, 5)) & 0xFFFFFFFF
-        ks = ((s0 ^ s2) + (s1 ^ s3)) & 0xFFFFFFFF
-        off = wi * 4
-        w_pt = struct.unpack_from('<I', plain_bytes, off)[0]
-        w_ct = w_pt ^ ks
-        struct.pack_into('<I', ct, off, w_ct)
-        m0 = ((m0 ^ w_ct) * mk0 + _rotl32(m1, 13)) & 0xFFFFFFFF
-        m1 = ((m1 ^ _rotl32(w_ct, 7)) * mk1 + m0) & 0xFFFFFFFF
-
-    rem = pt_len & 3
-    if rem:
-        s0 = (s0 + _rotl32(s1, 7) + 0x9E3779B9) & 0xFFFFFFFF
-        s1 = (s1 ^ _rotl32(s0, 21)) & 0xFFFFFFFF
-        s2 = (s2 + _rotl32(s3, 13) + s0) & 0xFFFFFFFF
-        s3 = (s3 ^ _rotl32(s2, 5)) & 0xFFFFFFFF
-        ks = ((s0 ^ s2) + (s1 ^ s3)) & 0xFFFFFFFF
-        base = full_words * 4
-        w_ct_tail = 0
-        for bi in range(rem):
-            cb = plain_bytes[base + bi] ^ ((ks >> (bi * 8)) & 0xFF)
-            ct[base + bi] = cb
-            w_ct_tail |= (cb << (bi * 8))
-        m0 = ((m0 ^ w_ct_tail) * mk0 + _rotl32(m1, 13)) & 0xFFFFFFFF
-        m1 = ((m1 ^ _rotl32(w_ct_tail, 7)) * mk1 + m0) & 0xFFFFFFFF
-
-    m0 = (m0 ^ (pt_len & 0xFFFFFFFF)) & 0xFFFFFFFF
-    m1 = (m1 ^ ((pt_len * 0x9E37 + 0x5A17) & 0xFFFFFFFF)) & 0xFFFFFFFF
-    for _ in range(6):
-        m0 = (m0 * mk0 + _rotl32(m1, 11) + 0x6A09E667) & 0xFFFFFFFF
-        m1 = (m1 * mk1 ^ _rotl32(m0, 17)) & 0xFFFFFFFF
-    return hdr_bytes + nonce16 + bytes(ct) + struct.pack('<2I', m0, m1)
-
-def _vip_inject_kdf(key_bytes, name_bytes):
-    k = [
-        0x243F6A88, 0x85A308D3, 0x13198A2E, 0x03707344,
-        0xA4093822, 0x299F31D0, 0x082EFA98, 0xEC4E6C89,
-    ]
-    inp = key_bytes + b'\xA7' + name_bytes
-    for idx, b in enumerate(inp):
-        i = idx & 7
-        j = (i + 3) & 7
-        v = ((k[i] ^ ((b * 0x9E37 + (idx + 1) * 0x85EB) & 0xFFFFFFFF)) * 0xC2B3) & 0xFFFFFFFF
-        k[i] = _rotl32((v + k[j]) & 0xFFFFFFFF, ((b + idx) & 15) + 5)
-        ni = (i + 1) & 7
-        k[ni] = (k[ni] ^ k[i] ^ 0xA5A55A5A) & 0xFFFFFFFF
-    for r in range(48):
-        i, j, kk = r & 7, (r + 1) & 7, (r + 5) & 7
-        x = (k[i] + _rotl32(k[j], (r % 23) + 3) + ((r + 1) * 0x9E37)) & 0xFFFFFFFF
-        k[i] = (_rotl32(x, 11) ^ k[kk]) & 0xFFFFFFFF
-        k[j] = ((k[j] + k[i]) * 0xE1D9) & 0xFFFFFFFF
-    return k
-
-_DEFAULT_WRAP_KW = (
-    0xB983E7FD, 0xEF897D00, 0x86C03139, 0xA6A15C3E,
-    0x1505A101, 0x49F864C7, 0xA239CAFC, 0x5366F4E7,
-)
-
-def _wrap_custom_fake_header(plain_bytes, key_str=None, name_str=None):
-    if key_str is not None and name_str is not None:
-        k = _vip_inject_kdf(str(key_str).encode('utf-8'), str(name_str).encode('utf-8'))
+            with RADAR_AUTH_LOCK:
+                RADAR_AUTH_CACHE.pop(cache_k, None)
+            return False, "Thiết bị chưa đăng ký với Key!", True
     else:
-        env_k = os.getenv("VIP_WRAP_KEY_STR", "").strip()
-        env_n = os.getenv("VIP_WRAP_NAME_STR", "").strip()
-        if env_k and env_n:
-            k = _vip_inject_kdf(env_k.encode('utf-8'), env_n.encode('utf-8'))
-        else:
-            k = _DEFAULT_WRAP_KW
-    return _arx32_encrypt_etm(plain_bytes, k[:4], k[4:8], _AK_FAKE_HDR, os.urandom(16))
+        return False, "Loại Key không hợp lệ!", True
 
-def _is_custom_fake_hdr_blob(raw_bytes):
-    return isinstance(raw_bytes, (bytes, bytearray)) and len(raw_bytes) >= 256 and raw_bytes[:232] == _AK_FAKE_HDR
-
-def ak_encrypt_transport_blob(inner_blob, client_key, client_hwid, pak_md5, c_nonce, srv_nonce):
-    """Ma hoa lop ngoai bang word-stream 32-bit + MAC 64-bit tu (key, hwid, pak_md5, nonces). Khong chua key/hwid/md5 trong goi tin."""
-    seed = f"AK_DL_WS_V1|{client_key}|{client_hwid}|{pak_md5}|{c_nonce}|{srv_nonce}".encode('utf-8')
-    sec_b = AK_APP_SECRET.encode('utf-8')
-    h_enc = hmac.new(sec_b, b"K1|" + seed, hashlib.sha256).digest()
-    h_mac = hmac.new(sec_b, b"K2|" + seed, hashlib.sha256).digest()
-    kw_enc = struct.unpack('<4I', h_enc[:16])
-    kw_mac = struct.unpack('<4I', h_mac[:16])
-    blob = _arx32_encrypt_etm(inner_blob, kw_enc, kw_mac, b"AKD1", os.urandom(16))
-    return base64.b64encode(blob).decode('ascii')
-
-_SCRIPT_RAM_CACHE = {}
-
-def _sanitize_script_id(name):
-    base = re.sub(r'[^a-zA-Z0-9._-]+', '_', str(name or "").strip()).strip('._')
-    return (base or "script")[:64]
-
-def _get_scripts_meta():
-    meta = {"active": "", "scripts": {}}
-    if db:
-        try:
-            doc = db.collection('settings').document('scripts_meta').get()
-            if doc.exists:
-                d = doc.to_dict() or {}
-                meta["active"] = str(d.get("active", "") or "")
-                meta["scripts"] = dict(d.get("scripts", {}) or {})
-                return meta
-        except Exception:
-            pass
-    meta_path = os.path.join(SCRIPTS_DIR, "meta.json")
-    if os.path.exists(meta_path):
-        try:
-            with open(meta_path, "r", encoding="utf-8") as f:
-                d = json.load(f)
-                meta["active"] = str(d.get("active", "") or "")
-                meta["scripts"] = dict(d.get("scripts", {}) or {})
-        except Exception:
-            pass
-    return meta
-
-def _save_scripts_meta(meta):
-    os.makedirs(SCRIPTS_DIR, exist_ok=True)
-    with open(os.path.join(SCRIPTS_DIR, "meta.json"), "w", encoding="utf-8") as f:
-        json.dump(meta, f)
-    if db:
-        try:
-            db.collection('settings').document('scripts_meta').set(meta)
-        except Exception:
-            pass
-
-def _save_vip_script(name, raw_bytes, set_active=False):
-    sid = _sanitize_script_id(name)
-    prewrapped = _is_custom_fake_hdr_blob(raw_bytes)
-    inner_blob = bytes(raw_bytes) if prewrapped else _wrap_custom_fake_header(bytes(raw_bytes))
-    orig_md5 = hashlib.md5(raw_bytes).hexdigest()
-    inner_md5 = hashlib.md5(inner_blob).hexdigest()
-
-    os.makedirs(SCRIPTS_DIR, exist_ok=True)
-    with open(os.path.join(SCRIPTS_DIR, f"{sid}.bin"), "wb") as f:
-        f.write(inner_blob)
-    _SCRIPT_RAM_CACHE[sid] = inner_blob
-
-    if db:
-        try:
-            b64_all = base64.b64encode(inner_blob).decode('ascii')
-            chunk_sz = 600000
-            num_chunks = (len(b64_all) + chunk_sz - 1) // chunk_sz
-            for idx in range(num_chunks):
-                db.collection('vip_scripts_data').document(f"{sid}_c_{idx}").set({
-                    "data": b64_all[idx * chunk_sz:(idx + 1) * chunk_sz]
-                })
-        except Exception:
-            num_chunks = 0
-    else:
-        num_chunks = 0
-
-    meta = _get_scripts_meta()
-    meta["scripts"][sid] = {
-        "name": sid,
-        "size": len(inner_blob),
-        "orig_size": len(raw_bytes),
-        "orig_md5": orig_md5,
-        "inner_md5": inner_md5,
-        "prewrapped": prewrapped,
-        "chunks": num_chunks,
-        "updated_at": get_vn_now().strftime("%Y-%m-%d %H:%M:%S")
-    }
-    if set_active or not meta.get("active"):
-        meta["active"] = sid
-    _save_scripts_meta(meta)
-    return sid, meta["scripts"][sid], meta["active"] == sid
-
-def _get_active_script_info():
-    meta = _get_scripts_meta()
-    active_id = meta.get("active", "")
-    info = meta.get("scripts", {}).get(active_id)
-    if not active_id or not info:
-        return "", None
-    return active_id, info
-
-def _load_active_script_blob():
-    active_id, info = _get_active_script_info()
-    if not active_id or not info:
-        return "", None, None
-    if active_id in _SCRIPT_RAM_CACHE:
-        return active_id, info, _SCRIPT_RAM_CACHE[active_id]
-    disk_path = os.path.join(SCRIPTS_DIR, f"{active_id}.bin")
-    if os.path.exists(disk_path):
-        with open(disk_path, "rb") as f:
-            blob = f.read()
-        _SCRIPT_RAM_CACHE[active_id] = blob
-        return active_id, info, blob
-    if db and info.get("chunks", 0) > 0:
-        try:
-            parts = []
-            for idx in range(int(info["chunks"])):
-                cdoc = db.collection('vip_scripts_data').document(f"{active_id}_c_{idx}").get()
-                if not cdoc.exists:
-                    return "", None, None
-                parts.append((cdoc.to_dict() or {}).get("data", ""))
-            blob = base64.b64decode("".join(parts))
-            _SCRIPT_RAM_CACHE[active_id] = blob
-            os.makedirs(SCRIPTS_DIR, exist_ok=True)
-            with open(disk_path, "wb") as f:
-                f.write(blob)
-            return active_id, info, blob
-        except Exception:
-            pass
-    return "", None, None
-
-def _delete_vip_script(name):
-    sid = _sanitize_script_id(name)
-    meta = _get_scripts_meta()
-    info = meta.get("scripts", {}).pop(sid, None)
-    if not info:
-        return False
-    _SCRIPT_RAM_CACHE.pop(sid, None)
-    disk_path = os.path.join(SCRIPTS_DIR, f"{sid}.bin")
-    if os.path.exists(disk_path):
-        try: os.remove(disk_path)
-        except Exception: pass
-    if db:
-        for idx in range(int(info.get("chunks", 0))):
-            try: db.collection('vip_scripts_data').document(f"{sid}_c_{idx}").delete()
-            except Exception: pass
-    if meta.get("active") == sid:
-        rem = sorted(meta["scripts"].keys())
-        meta["active"] = rem[0] if rem else ""
-    _save_scripts_meta(meta)
-    return True
+    if use_cache:
+        with RADAR_AUTH_LOCK:
+            if len(RADAR_AUTH_CACHE) > 4096:
+                RADAR_AUTH_CACHE.clear()
+            RADAR_AUTH_CACHE[cache_k] = (now_ts, True, "OK", False)
+    return True, "OK", False
 
 
 # ================= HỆ THỐNG MENU ĐỘNG TỪNG USER =================
@@ -736,18 +311,6 @@ def setup_user_menu(user_id):
             BotCommand("blockmodel", "Đưa thiết bị vào Blacklist"),
             BotCommand("unlockmodel", "Xóa thiết bị khỏi Blacklist"),
             BotCommand("listblock", "Xem danh sách máy bị chặn"),
-            BotCommand("addhash", "Thêm MD5 file PAK hợp lệ"),
-            BotCommand("delhash", "Xóa MD5 file PAK"),
-            BotCommand("listhash", "Xem cấu hình MD5 PAK & Lua"),
-            BotCommand("clearhash", "Xóa toàn bộ MD5 PAK"),
-            BotCommand("togglepakcheck", "Bật/tắt check MD5 PAK"),
-            BotCommand("addluahash", "Thêm MD5 Script Lua hợp lệ"),
-            BotCommand("delluahash", "Xóa MD5 Script Lua"),
-            BotCommand("toggleluacheck", "Bật/tắt check MD5 Lua"),
-            BotCommand("toggleuacheck", "Bật/tắt strict Game User-Agent"),
-            BotCommand("listscripts", "Danh sách Script trên Server"),
-            BotCommand("setscript", "Chọn Script đang chạy cho User"),
-            BotCommand("delscript", "Xóa Script khỏi Server"),
             BotCommand("addadmin", "Thêm Admin phụ (Chỉ ROOT)"),
             BotCommand("deladmin", "Xóa Admin phụ (Chỉ ROOT)"),
             BotCommand("listadmin", "Xem danh sách Admin phụ")
@@ -793,128 +356,38 @@ def auto_clean_expired_keys():
         
         time.sleep(7200)
 
-def _build_auth_ok(client_key, client_hwid, c_nonce, matched_md5, key_type, msg, sec_cfg):
-    """Tạo JSON phản hồi xác thực kèm chữ ký HMAC auth_sig và dl_token ngắn hạn để tải script."""
-    srv_nonce = uuid.uuid4().hex[:16]
-    auth_sig = _ak_hmac_hex(
-        f"AUTH|{client_key}|{client_hwid}|{c_nonce}|{srv_nonce}|{matched_md5}|{key_type}"
-    )
-    exp_ts = int(time.time()) + 120
-    dl_sig = _ak_hmac_hex(
-        f"DL_TOK|{client_key}|{client_hwid}|{matched_md5}|{c_nonce}|{srv_nonce}|{exp_ts}"
-    )
-    pak_tag = hashlib.sha256(
-        f"PAK_TAG|{c_nonce}|{srv_nonce}|{matched_md5}".encode('utf-8')
-    ).hexdigest()[:16] if matched_md5 else ""
-    active_id, active_info = _get_active_script_info()
-    return jsonify({
-        "status": True,
-        "msg": msg,
-        "type": key_type,
-        "srv_nonce": srv_nonce,
-        "auth_sig": auth_sig,
-        "dl_token": f"{exp_ts}.{dl_sig}",
-        "has_remote_script": bool(active_info),
-        "active_script": active_id,
-        "script_inner_md5": (active_info or {}).get("inner_md5", ""),
-        "script_orig_md5": (active_info or {}).get("orig_md5", ""),
-        "pak_tag": pak_tag,
-        "md5_required": bool(sec_cfg.get("require_pak_hash"))
-    })
-
 # ================= API CHECK KEY =================
 @server.route('/check_vip_key', methods=['POST'])
 def api_check_key():
     try:
         if not db: return jsonify({"status": False, "msg": "Lỗi Server Database"})
-
-        data = request.get_json(silent=True) or {}
-        def _get_f(name, default=""):
-            v = request.form.get(name)
-            if v is None:
-                v = data.get(name, default)
-            return str(v if v is not None else default).strip()
-
-        client_key = _get_f('key')
-        client_hwid = _get_f('hwid')
-        client_game_id = _get_f('game_id').lower()
-        c_nonce = _get_f('c_nonce')
-        ts = _get_f('ts')
-        pak_md5 = _get_f('pak_md5')
-        pak_name = _get_f('pak_name')
-        pak_hashes = _get_f('pak_hashes')
-        script_name = _get_f('script_name')
-        script_md5 = _get_f('script_md5')
-        raw_md5 = _get_f('raw_md5')
-        pre_dl = _get_f('pre_dl')
-        sig = _get_f('sig')
-
-        sec_cfg = get_security_config()
-
-        ok_ua, ua_err_resp = _check_client_ua(request, sec_cfg, "/check_vip_key", client_key, client_hwid, client_game_id)
-        if not ok_ua:
-            return ua_err_resp
+        
+        client_key = request.form.get('key', '').strip()
+        client_hwid = request.form.get('hwid', '').strip()
+        client_game_id = request.form.get('game_id', '').strip().lower()
+        client_nonce = request.form.get('nonce', '').strip()
 
         if not client_key:
-            return jsonify({"status": False, "msg": "Không nhận được dữ liệu Key từ Game!"})
+            data = request.get_json(silent=True) or {}
+            client_key = data.get('key', '').strip()
+            client_hwid = data.get('hwid', '').strip()
+            client_game_id = data.get('game_id', '').strip().lower()
+            client_nonce = data.get('nonce', '').strip()
 
-        # --- 0. KIỂM TRA CHỮ KÝ HMAC REQUEST (CHỐNG PATCH / GIẢ MẠO REQUEST) ---
-        expected_sig = _ak_hmac_hex(
-            f"AUTH_REQ|{client_key}|{client_hwid}|{c_nonce}|{pak_md5}|{ts}"
-        )
-        if (not c_nonce) or (not ts) or (not sig) or (not hmac.compare_digest(sig.lower(), expected_sig)):
-            if sec_cfg.get("auto_ban_crack") and client_hwid:
-                auto_block_hwid(client_hwid, "Hệ Thống (Giả mạo HMAC CheckKey)")
-            send_admin_notify(
-                f"🚨 *PHÁT HIỆN GIẢ MẠO XÁC THỰC* 🚨\n"
-                f"🔑 *Key:* `{_safe_tg_val(client_key)}`\n"
-                f"📱 *HWID:* `{_safe_tg_val(client_hwid)}`\n"
-                f"⚠️ *Lý do:* Sai chữ ký HMAC `/check_vip_key`."
-            )
-            return jsonify({"status": False, "kick": True, "err": "ERR_AUTH", "msg": "Phát hiện giả mạo xác thực! Thoát game."})
-
+        if not client_key or not client_hwid or client_hwid.upper() == 'UNKNOWN':
+            return jsonify({"status": False, "kick": True, "msg": "Thiếu Key hoặc HWID hợp lệ!"})
+        
         # --- 1. CHECK BLOCK HWID ---
-        if is_hwid_blocked(client_hwid):
-            return jsonify({"status": False, "kick": True, "err": "ERR_BLOCK", "msg": "Thiết bị của bạn đã bị Admin chặn!"})
-
-        # --- 1.5 CHECK TÊN + MD5 FILE PAK & SCRIPT LUA ---
-        ok_pak, matched_md5, pak_err = _check_pak_md5(sec_cfg, pak_md5, pak_name, pak_hashes)
-        if not ok_pak:
-            has_hashes = bool(sec_cfg.get("valid_hashes") or sec_cfg.get("valid_pak_pairs"))
-            do_ban = bool(has_hashes and sec_cfg.get("auto_ban_crack"))
-            locked_key, banned_hwid = (False, False)
-            if do_ban:
-                locked_key, banned_hwid = _lock_key_and_ban_device(
-                    client_key, client_hwid, client_game_id, "Sai Tên/MD5 file PAK"
-                )
-            if has_hashes:
-                send_admin_notify(
-                    f"🚫 *SAI TÊN / MD5 FILE PAK* 🚫\n"
-                    f"🔑 *Key:* `{_safe_tg_val(client_key)}` {'🔒 ĐÃ KHÓA' if locked_key else ''}\n"
-                    f"📱 *HWID:* `{_safe_tg_val(client_hwid)}` {'🚫 ĐÃ CHẶN' if banned_hwid else ''}\n"
-                    f"📦 *PAK gửi lên:* `{_safe_tg_val(pak_name)}`\n"
-                    f"🧬 *MD5 gửi lên:* `{_safe_tg_val(pak_md5)}`\n"
-                    f"ℹ️ *Chi tiết:* {_safe_tg_val(pak_err)}"
-                )
-            return jsonify({"status": False, "kick": do_ban, "err": "ERR_MD5", "msg": pak_err})
-
-        if script_name and sec_cfg.get("require_lua_hash"):
-            act_id, _ = _get_active_script_info()
-            if act_id and script_name.lower() != str(act_id).lower():
-                return jsonify({"status": False, "kick": False, "err": "ERR_LUA_NAME", "msg": f"Sai tên Script ({script_name} != {act_id})!"})
-
-        if pre_dl != "1":
-            ok_lua, lua_err = _check_lua_md5(sec_cfg, script_md5, raw_md5)
-            if not ok_lua:
-                has_lua_hashes = bool(sec_cfg.get("valid_lua_hashes"))
-                if has_lua_hashes:
-                    send_admin_notify(
-                        f"🚫 *SAI MD5 SCRIPT LUA* 🚫\n"
-                        f"🔑 *Key:* `{_safe_tg_val(client_key)}`\n"
-                        f"📱 *HWID:* `{_safe_tg_val(client_hwid)}`\n"
-                        f"🧬 *script_md5:* `{_safe_tg_val(script_md5)}`"
-                    )
-                return jsonify({"status": False, "kick": has_lua_hashes, "err": "ERR_LUA_MD5", "msg": lua_err})
+        try:
+            if db.collection('blocked_models').document(client_hwid).get().exists:
+                return jsonify({"status": False, "msg": "Thiết bị của bạn đã bị Admin chặn!"})
+            
+            blacklist_doc = db.collection('settings').document('blacklist').get()
+            if blacklist_doc.exists:
+                blocked_models = blacklist_doc.to_dict().get('models', [])
+                if client_hwid in blocked_models:
+                    return jsonify({"status": False, "msg": "Thiết bị của bạn đã bị Admin chặn!"})
+        except Exception: pass
 
         # --- 2. TÌM KEY ---
         doc, real_key_id = get_key_document(client_key, client_game_id)
@@ -935,7 +408,7 @@ def api_check_key():
 
         # --- 4. CHECK KHÓA & HẠN ---
         if key_data.get('is_locked', False) is True:
-             return jsonify({"status": False, "kick": True, "err": "ERR_LOCKED", "msg": "Key này đã bị khóa vĩnh viễn!"})
+             return jsonify({"status": False, "msg": "Key này đã bị khóa vĩnh viễn!"})
 
         now = get_vn_now()
         expiry_str = key_data.get('expiry')
@@ -975,14 +448,15 @@ def api_check_key():
                 doc_ref.update(update_fields)
                 notify_msg = (
                     f"👑 *ĐÃ KÍCH HOẠT KEY VIP ({key_game_id.upper()})* 👑\n"
-                    f"🔑 *Key:* `{_safe_tg_val(client_key)}`\n"
-                    f"📱 *HWID:* `{_safe_tg_val(client_hwid)}`\n"
+                    f"🔑 *Key:* `{client_key}`\n"
+                    f"📱 *HWID:* `{client_hwid}`\n"
                     f"🕒 *Thời gian:* `{now.strftime('%H:%M:%S %d/%m/%y')}`\n"
                     f"⏳ *Hết hạn:* `{expiry_str}`\n"
                     f"⏳ *Còn lại:* `{remain_str}`"
                 )
                 send_admin_notify(notify_msg)
-                return _build_auth_ok(client_key, client_hwid, c_nonce, matched_md5, "VIP", "VIP Active Success", sec_cfg)
+                auth_sig = ak_sign("AUTH", client_nonce, client_key, client_hwid, "VIP") if client_nonce else ""
+                return jsonify({"status": True, "msg": "VIP Active Success", "type": "VIP", "sig": auth_sig, "nonce": client_nonce, "srv_ts": int(time.time())})
 
             elif stored_hwid == client_hwid:
                 # Nếu key đã gắn sẵn HWID (từ Link4m) nhưng lần đầu vào game (chưa có expiry) -> Bắt đầu tính 24h
@@ -997,13 +471,14 @@ def api_check_key():
                     remain_str = str(remaining).split('.')[0].replace("days", "ngày").replace("day", "ngày")
                     notify_msg = (
                         f"👑 *KÍCH HOẠT KEY VƯỢT LINK ({key_game_id.upper()})* 👑\n"
-                        f"🔑 *Key:* `{_safe_tg_val(client_key)}`\n"
-                        f"📱 *HWID:* `{_safe_tg_val(client_hwid)}`\n"
+                        f"🔑 *Key:* `{client_key}`\n"
+                        f"📱 *HWID:* `{client_hwid}`\n"
                         f"⏳ *Hết hạn:* `{expiry_str}`\n"
                         f"⏳ *Còn lại:* `{remain_str}`"
                     )
                     send_admin_notify(notify_msg)
-                return _build_auth_ok(client_key, client_hwid, c_nonce, matched_md5, "VIP", "VIP Login Success", sec_cfg)
+                auth_sig = ak_sign("AUTH", client_nonce, client_key, client_hwid, "VIP") if client_nonce else ""
+                return jsonify({"status": True, "msg": "VIP Login Success", "type": "VIP", "sig": auth_sig, "nonce": client_nonce, "srv_ts": int(time.time())})
             else:
                 return jsonify({"status": False, "msg": "❌ Sai thiết bị! Vui lòng liên hệ Admin reset."})
 
@@ -1013,7 +488,8 @@ def api_check_key():
             max_dev = key_data.get('max_devices', 1)
 
             if client_hwid in hwids:
-                return _build_auth_ok(client_key, client_hwid, c_nonce, matched_md5, "FREE", "FREE Login Success", sec_cfg)
+                auth_sig = ak_sign("AUTH", client_nonce, client_key, client_hwid, "FREE") if client_nonce else ""
+                return jsonify({"status": True, "msg": "FREE Login Success", "type": "FREE", "sig": auth_sig, "nonce": client_nonce, "srv_ts": int(time.time())})
 
             elif len(hwids) < max_dev:
                 update_fields = {
@@ -1032,135 +508,21 @@ def api_check_key():
                 doc_ref.update(update_fields)
                 notify_msg = (
                     f"🎁 *ĐÃ KÍCH HOẠT KEY FREE ({key_game_id.upper()})* 🎁\n"
-                    f"🔑 *Key:* `{_safe_tg_val(client_key)}`\n"
-                    f"📱 *HWID:* `{_safe_tg_val(client_hwid)}`\n"
+                    f"🔑 *Key:* `{client_key}`\n"
+                    f"📱 *HWID:* `{client_hwid}`\n"
                     f"🔢 *Slot:* {len(hwids) + 1}/{max_dev}\n"
                     f"⏳ *Hết hạn:* `{expiry_str}`\n"
                     f"⏳ *Còn lại:* `{remain_str}`"
                 )
                 send_admin_notify(notify_msg)
-                return _build_auth_ok(client_key, client_hwid, c_nonce, matched_md5, "FREE", "FREE Active Success", sec_cfg)
+                auth_sig = ak_sign("AUTH", client_nonce, client_key, client_hwid, "FREE") if client_nonce else ""
+                return jsonify({"status": True, "msg": "FREE Active Success", "type": "FREE", "sig": auth_sig, "nonce": client_nonce, "srv_ts": int(time.time())})
             else:
                 return jsonify({"status": False, "msg": "Key đã đầy slot (Full Devices)"})
 
         return jsonify({"status": False, "msg": "Lỗi dữ liệu Key."})
     except Exception as e:
         return jsonify({"status": False, "msg": f"System Error: {str(e)}"})
-
-# ================= API TẢI SCRIPT BẢO MẬT (SAU KHI QUA 3/3 XÁC THỰC) =================
-@server.route('/download_vip_script', methods=['POST'])
-def api_download_vip_script():
-    try:
-        if not db:
-            return jsonify({"status": False, "msg": "Lỗi DB"}), 500
-
-        data = request.get_json(silent=True) or {}
-        def _gf(name, default=""):
-            v = request.form.get(name)
-            if v is None:
-                v = data.get(name, default)
-            return str(v if v is not None else default).strip()
-
-        client_key = _gf('key')
-        client_hwid = _gf('hwid')
-        client_game_id = _gf('game_id', 'luavip').lower()
-        c_nonce = _gf('c_nonce')
-        srv_nonce = _gf('srv_nonce')
-        dl_token = _gf('dl_token')
-        pak_md5 = _gf('pak_md5')
-        pak_name = _gf('pak_name')
-        pak_hashes = _gf('pak_hashes')
-        script_name = _gf('script_name')
-        ts = _gf('ts')
-        sig = _gf('sig')
-
-        sec_cfg = get_security_config()
-        ok_ua, ua_err_resp = _check_client_ua(request, sec_cfg, "/download_vip_script", client_key, client_hwid, client_game_id)
-        if not ok_ua:
-            return ua_err_resp
-
-        # --- BẮT BUỘC PHẢI CÓ ĐỦ CHỨNG THỰC TỪ /check_vip_key ---
-        if not client_key or not client_hwid or not c_nonce or not srv_nonce or not dl_token or not ts or not sig:
-            send_admin_notify(
-                f"🚨 *CHẶN TẢI SCRIPT TRÁI PHÉP (/download_vip_script)* 🚨\n"
-                f"🔑 *Key:* `{_safe_tg_val(client_key)}`\n"
-                f"📱 *HWID:* `{_safe_tg_val(client_hwid)}`\n"
-                f"⚠️ *Lý do:* Gọi thẳng API tải mà chưa xác thực 3/3!"
-            )
-            return jsonify({"status": False, "kick": True, "err": "ERR_AUTH", "msg": "Chưa xác thực 3/3 điều kiện!"}), 403
-
-        exp_req_sig = _ak_hmac_hex(
-            f"DL_REQ|{client_key}|{client_hwid}|{c_nonce}|{srv_nonce}|{pak_md5}|{ts}"
-        )
-        if not hmac.compare_digest(sig.lower(), exp_req_sig):
-            send_admin_notify(
-                f"🚨 *GIẢ MẠO CHỮ KÝ TẢI SCRIPT* 🚨\n"
-                f"🔑 *Key:* `{_safe_tg_val(client_key)}`\n"
-                f"📱 *HWID:* `{_safe_tg_val(client_hwid)}`"
-            )
-            return jsonify({"status": False, "kick": True, "err": "ERR_AUTH", "msg": "Sai chữ ký tải Script!"}), 403
-
-        # Kiểm tra dl_token cấp từ /check_vip_key
-        if '.' not in dl_token:
-            return jsonify({"status": False, "kick": True, "err": "ERR_AUTH", "msg": "Token tải không hợp lệ!"}), 403
-        exp_s, tok_sig = dl_token.split('.', 1)
-        try:
-            exp_val = int(exp_s)
-        except Exception:
-            return jsonify({"status": False, "kick": True, "err": "ERR_AUTH", "msg": "Token lỗi định dạng!"}), 403
-        if int(time.time()) > exp_val + 30:
-            return jsonify({"status": False, "msg": "Phiên tải hết hạn, vui lòng xác thực lại!"}), 403
-        exp_tok_sig = _ak_hmac_hex(
-            f"DL_TOK|{client_key}|{client_hwid}|{pak_md5}|{c_nonce}|{srv_nonce}|{exp_s}"
-        )
-        if not hmac.compare_digest(tok_sig.lower(), exp_tok_sig):
-            return jsonify({"status": False, "kick": True, "err": "ERR_AUTH", "msg": "Token không khớp phiên xác thực!"}), 403
-
-        # --- KIỂM TRA LẠI 3/3 ĐIỀU KIỆN TRỰC TIẾP TRÊN DB TRƯỚC KHI XUẤT SCRIPT ---
-        sec_cfg = get_security_config()
-        ok_pak, matched_md5, pak_err = _check_pak_md5(sec_cfg, pak_md5, pak_name, pak_hashes)
-        if not ok_pak:
-            has_hashes = bool(sec_cfg.get("valid_hashes") or sec_cfg.get("valid_pak_pairs"))
-            do_ban = bool(has_hashes and sec_cfg.get("auto_ban_crack"))
-            locked_key, banned_hwid = (False, False)
-            if do_ban:
-                locked_key, banned_hwid = _lock_key_and_ban_device(
-                    client_key, client_hwid, client_game_id, "Sai Tên/MD5 file PAK (/download_vip_script)"
-                )
-            if has_hashes:
-                send_admin_notify(
-                    f"🚫 *CHẶN TẢI SCRIPT DO SAI TÊN / MD5 PAK* 🚫\n"
-                    f"🔑 *Key:* `{_safe_tg_val(client_key)}` {'🔒 ĐÃ KHÓA' if locked_key else ''}\n"
-                    f"📱 *HWID:* `{_safe_tg_val(client_hwid)}` {'🚫 ĐÃ CHẶN' if banned_hwid else ''}\n"
-                    f"📦 *PAK:* `{_safe_tg_val(pak_name)}` (`{_safe_tg_val(pak_md5)}`)"
-                )
-            return jsonify({"status": False, "kick": do_ban, "err": "ERR_MD5", "msg": pak_err}), 403
-
-        ok_acc, _, acc_err = verify_vip_free_access(
-            client_key, client_hwid, client_game_id, check_md5=False
-        )
-        if not ok_acc:
-            send_admin_notify(
-                f"🚫 *CHẶN TẢI SCRIPT DO KEY/HWID* 🚫\n"
-                f"🔑 *Key:* `{_safe_tg_val(client_key)}`\n"
-                f"📱 *HWID:* `{_safe_tg_val(client_hwid)}`\n"
-                f"⚠️ *Lý do:* {_safe_tg_val(acc_err)}"
-            )
-            return jsonify({"status": False, "kick": True, "err": "ERR_AUTH", "msg": acc_err}), 403
-
-        active_id, active_info, inner_blob = _load_active_script_blob()
-        if not inner_blob:
-            return jsonify({"status": False, "msg": "Server chưa có Script active (/setscript trên BOT)!"}), 404
-        if script_name and active_id and script_name.lower() != str(active_id).lower():
-            return jsonify({"status": False, "kick": False, "err": "ERR_LUA_NAME", "msg": f"Sai tên Script ({script_name} != {active_id})!"}), 403
-
-        # Mã hóa lớp ngoài bằng word-stream 32-bit + MAC 64-bit từ (key + hwid + pak_md5). Tuyệt đối không chứa key/hwid/md5.
-        payload_b64 = ak_encrypt_transport_blob(
-            inner_blob, client_key, client_hwid, matched_md5, c_nonce, srv_nonce
-        )
-        return Response(payload_b64, status=200, mimetype="text/plain; charset=utf-8")
-    except Exception as e:
-        return jsonify({"status": False, "msg": f"Download Error: {str(e)}"}), 500
 
 # ================= API STATS =================
 @server.route('/stats', methods=['GET'])
@@ -1273,25 +635,6 @@ _VD: `/custom free LUAPAK 100 30d AKMOD-FREE`_
 ▪ `/addadmin <ID_Telegram>` : Cấp quyền Admin cho người khác.
 ▪️ `/deladmin <ID_Telegram>` : Thu hồi quyền Admin phụ.
 ▪️ `/listadmin` : Xem danh sách Admin phụ đang hoạt động.
-
-*5️⃣ BẢO MẬT MD5 PAK & LUA (CHỈ ROOT)*
-▪️ `/addhash <md5>` : Thêm MD5 file `.pak` hợp lệ (tự bật check, không gắn cứng tên file).
-▪️ `/delhash <md5>` : Xóa 1 MD5 `.pak`.
-▪️ `/clearhash` : Xóa toàn bộ danh sách MD5 `.pak`.
-▪️ `/togglepakcheck` : Bật/tắt kiểm tra MD5 `.pak`.
-▪️ `/addluahash <md5>` : Thêm MD5 script Lua hợp lệ (không gắn cứng tên file).
-▪️ `/delluahash <md5>` : Xóa MD5 script Lua.
-▪️ `/toggleluacheck` : Bật/tắt kiểm tra MD5 script Lua.
-▪️ `/toggleautoban` : Bật/tắt tự động ban HWID khi sai HMAC/MD5.
-▪️ `/toggleuacheck` : Bật/tắt kiểm tra nghiêm ngặt User-Agent Game (luôn chặn Python/curl UA).
-▪️ `/listhash` : Xem toàn bộ cấu hình MD5 hiện tại.
-_💡 Mẹo: Gửi thẳng file `.pak` cho Bot để tự lấy MD5 và thêm vào whitelist!_
-
-*6️⃣ QUẢN LÝ NHIỀU SCRIPT TRÊN SERVER (CHỈ ROOT)*
-▪️ Gửi thẳng file `.lua` / `.luac` / `.bin` (đã bọc custom+fake header hoặc bytecode/SM4+LZ4 thô) cho Bot để upload lên Server (1 MD5 PAK dùng chung cho mọi Script!).
-▪️ `/listscripts` : Xem tất cả Script đã upload & Script đang active.
-▪️ `/setscript <ten_script>` : Chọn Script người dùng sẽ tải về & chạy.
-▪️ `/delscript <ten_script>` : Xóa Script khỏi Server.
 """
         bot.reply_to(m, help_text, parse_mode="Markdown")
         
@@ -2096,237 +1439,6 @@ def list_block_cmd(m):
         bot.reply_to(m, msg, parse_mode="Markdown")
     except Exception as e: bot.reply_to(m, f"Lỗi: {e}")
 
-# --- LỆNH QUẢN LÝ MD5 PAK & SCRIPT LUA (CHỈ ROOT) ---
-def _sec_doc_ref():
-    return db.collection('settings').document('security')
-
-def _extract_md5_tokens(text):
-    return [t.lower() for t in re.findall(r'\b[0-9a-fA-F]{32}\b', text or "")]
-
-@bot.message_handler(commands=['addhash'])
-def add_hash_cmd(m):
-    if not check_root_admin(m.from_user.id):
-        return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được cấu hình MD5!")
-    if not db: return bot.reply_to(m, "❌ Lỗi DB.")
-    hashes = _extract_md5_tokens(m.text)
-    if not hashes:
-        return bot.reply_to(m, "⚠️ Dùng: `/addhash <md5_32_ky_tu>` (hoặc gửi thẳng file `.pak` cho Bot)", parse_mode="Markdown")
-    _sec_doc_ref().set({"valid_hashes": firestore.ArrayUnion(hashes), "pak_names": [], "require_pak_hash": True}, merge=True)
-    bot.reply_to(m, f"✅ Đã thêm {len(hashes)} MD5 PAK và BẬT check MD5 (không giới hạn tên `.pak`):\n" + "\n".join(f"- `{h}`" for h in hashes), parse_mode="Markdown")
-
-@bot.message_handler(commands=['delhash'])
-def del_hash_cmd(m):
-    if not check_root_admin(m.from_user.id):
-        return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được cấu hình MD5!")
-    if not db: return bot.reply_to(m, "❌ Lỗi DB.")
-    hashes = _extract_md5_tokens(m.text)
-    if not hashes:
-        return bot.reply_to(m, "⚠️ Dùng: `/delhash <md5>`", parse_mode="Markdown")
-    _sec_doc_ref().set({"valid_hashes": firestore.ArrayRemove(hashes)}, merge=True)
-    bot.reply_to(m, f"🗑 Đã xóa MD5 PAK: `{', '.join(hashes)}`", parse_mode="Markdown")
-
-@bot.message_handler(commands=['clearhash'])
-def clear_hash_cmd(m):
-    if not check_root_admin(m.from_user.id):
-        return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được cấu hình MD5!")
-    if not db: return bot.reply_to(m, "❌ Lỗi DB.")
-    _sec_doc_ref().set({"valid_hashes": [], "valid_pak_pairs": {}, "pak_names": [], "require_pak_hash": False}, merge=True)
-    bot.reply_to(m, "🧹 Đã xóa toàn bộ Tên+MD5 PAK và tạm tắt check PAK.")
-
-@bot.message_handler(commands=['pakname', 'delpakname'])
-def pak_name_cmd(m):
-    if not check_root_admin(m.from_user.id):
-        return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được cấu hình!")
-    bot.reply_to(
-        m,
-        "ℹ️ Gửi thẳng file `.pak` (hoặc `/clearhash`) để quản lý danh sách *Tên + MD5* file PAK.",
-        parse_mode="Markdown"
-    )
-
-def del_pak_name_cmd(m):
-    return pak_name_cmd(m)
-
-@bot.message_handler(commands=['addluahash'])
-def add_lua_hash_cmd(m):
-    if not check_root_admin(m.from_user.id):
-        return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được cấu hình!")
-    if not db: return bot.reply_to(m, "❌ Lỗi DB.")
-    hashes = _extract_md5_tokens(m.text)
-    if not hashes:
-        return bot.reply_to(m, "⚠️ Dùng: `/addluahash <md5_script>`", parse_mode="Markdown")
-    _sec_doc_ref().set({"valid_lua_hashes": firestore.ArrayUnion(hashes), "require_lua_hash": True}, merge=True)
-    bot.reply_to(m, f"✅ Đã thêm {len(hashes)} MD5 Script Lua và BẬT check Lua MD5!", parse_mode="Markdown")
-
-@bot.message_handler(commands=['delluahash'])
-def del_lua_hash_cmd(m):
-    if not check_root_admin(m.from_user.id):
-        return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được cấu hình!")
-    if not db: return bot.reply_to(m, "❌ Lỗi DB.")
-    hashes = _extract_md5_tokens(m.text)
-    if not hashes:
-        return bot.reply_to(m, "⚠️ Dùng: `/delluahash <md5_script>`", parse_mode="Markdown")
-    _sec_doc_ref().set({"valid_lua_hashes": firestore.ArrayRemove(hashes)}, merge=True)
-    bot.reply_to(m, f"🗑 Đã xóa MD5 Script Lua: `{', '.join(hashes)}`", parse_mode="Markdown")
-
-def _toggle_sec_flag(m, field_name, label):
-    if not check_root_admin(m.from_user.id):
-        return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được dùng lệnh này!")
-    if not db: return bot.reply_to(m, "❌ Lỗi DB.")
-    cfg = get_security_config()
-    new_val = not bool(cfg.get(field_name))
-    _sec_doc_ref().set({field_name: new_val}, merge=True)
-    bot.reply_to(m, f"🛡 {label}: *{'BẬT' if new_val else 'TẮT'}*", parse_mode="Markdown")
-
-@bot.message_handler(commands=['togglepakcheck'])
-def toggle_pak_check_cmd(m):
-    _toggle_sec_flag(m, "require_pak_hash", "Check MD5 PAK")
-
-@bot.message_handler(commands=['toggleluacheck'])
-def toggle_lua_check_cmd(m):
-    _toggle_sec_flag(m, "require_lua_hash", "Check MD5 Script Lua")
-
-@bot.message_handler(commands=['toggleautoban'])
-def toggle_auto_ban_cmd(m):
-    _toggle_sec_flag(m, "auto_ban_crack", "Auto-Ban HWID khi sai HMAC/MD5")
-
-@bot.message_handler(commands=['toggleuacheck'])
-def toggle_ua_check_cmd(m):
-    _toggle_sec_flag(m, "strict_ua_check", "Check UE4 Android+iOS User-Agent (luôn chặn Python/curl UA)")
-
-@bot.message_handler(commands=['listhash'])
-def list_hash_cmd(m):
-    if not check_root_admin(m.from_user.id):
-        return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được xem cấu hình MD5!")
-    cfg = get_security_config()
-    pair_lines = []
-    for pname, phs in sorted((cfg.get("valid_pak_pairs") or {}).items()):
-        for ph in phs:
-            pair_lines.append(f"  • `{pname}` → `{ph}`")
-    pak_list = "\n".join(pair_lines) or "\n".join(f"  • `{h}`" for h in cfg["valid_hashes"]) or "  (Trống)"
-    lua_list = "\n".join(f"  • `{h}`" for h in cfg["valid_lua_hashes"]) or "  (Trống)"
-    msg = (
-        f"🛡 *CẤU HÌNH BẢO MẬT TÊN + MD5 & UE4* 🛡\n"
-        f"• Check Tên+MD5 PAK: *{'BẬT' if cfg['require_pak_hash'] else 'TẮT'}*\n"
-        f"• Danh sách PAK:\n{pak_list}\n\n"
-        f"• Check Tên+MD5 Lua: *{'BẬT' if cfg['require_lua_hash'] else 'TẮT'}*\n"
-        f"• Danh sách MD5 Lua:\n{lua_list}\n\n"
-        f"• Auto-Ban Crack (HMAC/MD5): *{'BẬT' if cfg['auto_ban_crack'] else 'TẮT'}*\n"
-        f"• Check UE4 (Android+iOS): *{'BẬT' if cfg.get('strict_ua_check', True) else 'TẮT'}* _(Sai UE: Khóa Key + Chặn Thiết Bị)_"
-    )
-    bot.reply_to(m, msg, parse_mode="Markdown")
-
-@bot.message_handler(commands=['listscripts'])
-def list_scripts_cmd(m):
-    if not check_root_admin(m.from_user.id):
-        return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được xem danh sách Script!")
-    meta = _get_scripts_meta()
-    scripts = meta.get("scripts") or {}
-    active = meta.get("active", "")
-    if not scripts:
-        return bot.reply_to(m, "📭 Server chưa có Script nào.\n_Gửi thẳng file `.lua` / `.luac` vào chat này để upload!_", parse_mode="Markdown")
-    lines = ["📂 *DANH SÁCH SCRIPT TRÊN SERVER* 📂\n_(1 MD5 PAK dùng được cho tất cả Script)_\n"]
-    for sid in sorted(scripts.keys()):
-        info = scripts[sid]
-        mark = "✅ *ĐANG CHỌN*" if sid == active else "▫️"
-        kb = info.get("size", 0) / 1024.0
-        wrap_lbl = "Custom+FakeHdr gốc" if info.get("prewrapped") else "Auto-Wrap Custom+FakeHdr"
-        lines.append(f"{mark} `{sid}` ({kb:.1f} KB • {wrap_lbl})\n   MD5: `{info.get('inner_md5', '')[:12]}...`")
-    lines.append("\n👉 Đổi script người dùng tải bằng: `/setscript <ten_script>`")
-    bot.reply_to(m, "\n".join(lines), parse_mode="Markdown")
-
-@bot.message_handler(commands=['setscript'])
-def set_script_cmd(m):
-    if not check_root_admin(m.from_user.id):
-        return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được chọn Script!")
-    parts = m.text.split(maxsplit=1)
-    if len(parts) < 2 or not parts[1].strip():
-        return bot.reply_to(m, "⚠️ Dùng: `/setscript <ten_script>` (gõ `/listscripts` để xem tên)", parse_mode="Markdown")
-    sid = _sanitize_script_id(parts[1].strip())
-    meta = _get_scripts_meta()
-    if sid not in (meta.get("scripts") or {}):
-        return bot.reply_to(m, f"❌ Không tìm thấy script `{_safe_tg_val(sid)}`.", parse_mode="Markdown")
-    meta["active"] = sid
-    _save_scripts_meta(meta)
-    bot.reply_to(m, f"✅ Đã chuyển Script active sang: `{sid}`!\nTất cả user có Key + HWID + PAK MD5 hợp lệ sẽ tự động tải `{sid}`.", parse_mode="Markdown")
-
-@bot.message_handler(commands=['delscript'])
-def del_script_cmd(m):
-    if not check_root_admin(m.from_user.id):
-        return bot.reply_to(m, "❌ Chỉ ROOT ADMIN mới được xóa Script!")
-    parts = m.text.split(maxsplit=1)
-    if len(parts) < 2 or not parts[1].strip():
-        return bot.reply_to(m, "⚠️ Dùng: `/delscript <ten_script>`", parse_mode="Markdown")
-    target = parts[1].strip()
-    if _delete_vip_script(target):
-        active_id, _ = _get_active_script_info()
-        bot.reply_to(m, f"🗑 Đã xóa script `{_safe_tg_val(target)}`.\nActive hiện tại: `{active_id or 'Không có'}`", parse_mode="Markdown")
-    else:
-        bot.reply_to(m, f"❌ Không tìm thấy script `{_safe_tg_val(target)}`.", parse_mode="Markdown")
-
-@bot.message_handler(content_types=['document'])
-def handle_security_document(m):
-    if not check_root_admin(m.from_user.id):
-        return
-    try:
-        doc_obj = m.document
-        fname = (doc_obj.file_name or "").strip()
-        lower_name = fname.lower()
-        if not (lower_name.endswith('.pak') or lower_name.endswith('.lua') or lower_name.endswith('.luac') or lower_name.endswith('.bin')):
-            return
-        file_info = bot.get_file(doc_obj.file_id)
-        raw_bytes = bot.download_file(file_info.file_path)
-        file_md5 = hashlib.md5(raw_bytes).hexdigest()
-        if lower_name.endswith('.pak') and db:
-            pak_base = lower_name.replace('\\', '/').split('/')[-1]
-            cur_cfg = get_security_config()
-            pairs = dict(cur_cfg.get("valid_pak_pairs") or {})
-            lst = list(pairs.get(pak_base) or [])
-            if file_md5 not in lst:
-                lst.append(file_md5)
-            pairs[pak_base] = lst
-            _sec_doc_ref().set({
-                "valid_hashes": firestore.ArrayUnion([file_md5]),
-                "valid_pak_pairs": pairs,
-                "require_pak_hash": True
-            }, merge=True)
-            bot.reply_to(
-                m,
-                f"✅ Đã thêm Tên + MD5 file PAK vào whitelist!\n📦 Tên PAK: `{_safe_tg_val(fname)}`\n🧬 MD5: `{file_md5}`\n_(Bắt buộc khớp cả Tên file + MD5)_",
-                parse_mode="Markdown"
-            )
-            return
-
-        caption = (getattr(m, "caption", None) or "").strip()
-        if caption.lower().startswith("/hash"):
-            if db:
-                _sec_doc_ref().set({"valid_lua_hashes": firestore.ArrayUnion([file_md5])}, merge=True)
-            bot.reply_to(m, f"🧬 MD5 Script `{_safe_tg_val(fname)}`:\n`{file_md5}`", parse_mode="Markdown")
-            return
-
-        # Lưu làm Script có thể chọn trên Server (giữ nguyên Custom+FakeHdr nếu đã bọc sẵn)
-        custom_name = fname
-        set_active = True if "active" in caption.lower() or "use" in caption.lower() else False
-        clean_cap = re.sub(r'^/(addscript|upload)\s*', '', caption, flags=re.I).strip()
-        if clean_cap and not clean_cap.startswith('/'):
-            toks = clean_cap.split()
-            if toks and toks[0].lower() not in ("active", "use"):
-                custom_name = toks[0]
-
-        sid, info, is_now_active = _save_vip_script(custom_name, raw_bytes, set_active=set_active)
-        if db:
-            _sec_doc_ref().set({
-                "valid_lua_hashes": firestore.ArrayUnion([info["orig_md5"], info["inner_md5"]])
-            }, merge=True)
-        wrap_mode = "Giữ nguyên Custom+FakeHdr gốc" if info["prewrapped"] else "Đã tự bọc Custom+FakeHdr"
-        act_line = "🔥 *ĐANG ACTIVE NGAY*" if is_now_active else f"👉 Gõ `/setscript {sid}` để cho user dùng bản này."
-        bot.reply_to(
-            m,
-            f"✅ Đã lưu Script lên Server!\n📄 ID: `{sid}`\n📦 Size: `{info['size']:,}` bytes ({wrap_mode})\n🧬 MD5 inner: `{info['inner_md5']}`\n{act_line}",
-            parse_mode="Markdown"
-        )
-    except Exception as e:
-        bot.reply_to(m, f"⚠️ Lỗi xử lý file: {e}")
-
 # ================= STARTUP =================
 def start_services():
     try:
@@ -2353,94 +1465,77 @@ start_services()
 # ================= API GỬI ẢNH FEEDBACK TOP 1 =================
 @server.route('/send_feedback', methods=['POST'])
 def send_top1():
-    base64_image = request.form.get('base64_image')
-    caption = request.form.get('caption')
-    vip_key = request.form.get('vip_key', '').strip()
-    hwid = request.form.get('hwid', '').strip()
-    game_id = request.form.get('game_id', 'luavip').strip().lower()
-    pak_md5 = request.form.get('pak_md5', '').strip()
-    pak_name = request.form.get('pak_name', '').strip()
-    pak_hashes = request.form.get('pak_hashes', '').strip()
-    ts = request.form.get('ts', '').strip()
-    sig = request.form.get('sig', '').strip()
+    data_json = request.get_json(silent=True) or {}
+    base64_image = request.form.get('base64_image') or data_json.get('base64_image')
+    caption = request.form.get('caption') or data_json.get('caption')
+    vip_key = (request.form.get('vip_key') or request.form.get('key') or data_json.get('vip_key') or data_json.get('key') or '').strip()
+    hwid = (request.form.get('hwid') or data_json.get('hwid') or '').strip()
+    game_id = (request.form.get('game_id') or data_json.get('game_id') or 'luavip').strip().lower()
+    nonce = (request.form.get('nonce') or data_json.get('nonce') or '').strip()
+    sig = (request.form.get('sig') or data_json.get('sig') or '').strip()
 
-    sec_cfg = get_security_config()
-    ok_ua, ua_err_resp = _check_client_ua(request, sec_cfg, "/send_feedback", vip_key, hwid, game_id)
-    if not ok_ua:
-        return ua_err_resp
+    if not base64_image or not caption or not vip_key or not hwid or hwid.upper() == 'UNKNOWN':
+        return jsonify({"status": False, "kick": True, "msg": "Thiếu KEY/HWID hoặc nghi ngờ Spam"}), 403
 
-    if not vip_key or not hwid or not ts or not sig:
-        send_admin_notify(
-            f"🚨 *CHẶN FEEDBACK THIẾU XÁC THỰC* 🚨\n"
-            f"🔑 *Key:* `{_safe_tg_val(vip_key)}`\n"
-            f"📱 *HWID:* `{_safe_tg_val(hwid)}`"
-        )
-        return jsonify({"status": False, "kick": True, "err": "ERR_AUTH", "msg": "Thiếu Key, HWID hoặc chữ ký bảo mật!"}), 403
-
-    expected_sig = _ak_hmac_hex(f"FB_REQ|{vip_key}|{hwid}|{pak_md5}|{ts}")
-    if not hmac.compare_digest(sig.lower(), expected_sig):
-        send_admin_notify(
-            f"🚨 *GIẢ MẠO CHỮ KÝ /send_feedback* 🚨\n"
-            f"🔑 *Key:* `{_safe_tg_val(vip_key)}`\n"
-            f"📱 *HWID:* `{_safe_tg_val(hwid)}`"
-        )
-        return jsonify({"status": False, "kick": True, "err": "ERR_AUTH", "msg": "Sai chữ ký bảo mật Feedback!"}), 403
-
-    if not base64_image or not caption:
-        return jsonify({"status": False, "msg": "Thiếu dữ liệu ảnh hoặc caption"}), 400
+    if not nonce or not sig or sig != ak_sign("FEEDBACK_REQ", nonce, vip_key, hwid, str(len(base64_image))):
+        return jsonify({"status": False, "kick": True, "msg": "Phát hiện giả mạo chữ ký Feedback!"}), 403
 
     clean_caption = caption.replace('\r', '')
     safe_pattern = r"^🏆 <b>PAK LUA VIP AKMODPUBG</b> 🏆\n🔥 <b>AUTO FEEDBACK GROUP VIP</b> 🔥\n⏰ <b>Thời gian: .*</b>\n👤 <b>Tên nhân vật: \*\*\*\*\*</b>\n🔑 <b>UID: .*</b>\n🔫 <b>Số Kill: \d+</b>\n🎖 <b>Rank: .*</b>\n💬 <b>MUA MOD VIP IB ADMIN @nanamod96</b>$"
-
+    
     if not re.match(safe_pattern, clean_caption):
         try:
-            auto_block_hwid(hwid, "Hệ Thống (Sửa Text Feedback)")
-            notify_msg = (
-                f"🚫 *CHẶN THIẾT BỊ SỬA TEXT FEEDBACK* 🚫\n"
-                f"🔑 *Key đang dùng:* `{_safe_tg_val(vip_key)}`\n"
-                f"📱 *HWID bị chặn:* `{_safe_tg_val(hwid)}` (Đã đưa vào Blacklist)\n"
-                f"⚠️ *Lý do:* Cố tình sửa đoạn Text gửi ảnh Feedback.\n"
-            )
-            use_token = FEEDBACK_BOT_TOKEN if FEEDBACK_BOT_TOKEN else BOT_TOKEN
-            requests.post(f"https://api.telegram.org/bot{use_token}/sendMessage", data={
-                "chat_id": REAL_ADMIN_ID,
-                "text": notify_msg,
-                "parse_mode": "Markdown"
-            })
+            doc, _ = get_key_document(vip_key, game_id)
+            if doc:
+                if hwid:
+                    db.collection('blocked_models').document(hwid).set({
+                        "creator_id": "AUTO_BAN",
+                        "creator": "Hệ Thống (Sửa Text Feedback)",
+                        "created_at": firestore.SERVER_TIMESTAMP
+                    })
+
+                notify_msg = (
+                    f"🚫 *CHẶN THIẾT BỊ SỬA TEXT FEEDBACK* 🚫\n"
+                    f"🔑 *Key đang dùng:* `{vip_key}`\n"
+                    f"📱 *HWID bị chặn:* `{hwid}` (Đã đưa vào Blacklist)\n"
+                    f"⚠️ *Lý do:* Cố tình sửa đoạn Text gửi ảnh Feedback.\n"
+                )
+                use_token = FEEDBACK_BOT_TOKEN if FEEDBACK_BOT_TOKEN else BOT_TOKEN
+                requests.post(f"https://api.telegram.org/bot{use_token}/sendMessage", data={
+                    "chat_id": REAL_ADMIN_ID,
+                    "text": notify_msg,
+                    "parse_mode": "Markdown"
+                })
         except Exception:
             pass
-        return jsonify({"status": False, "kick": True, "err": "ERR_AUTH", "msg": "Phát hiện sửa đổi dữ liệu! Thiết bị của bạn đã bị chặn."}), 403
+        return jsonify({"status": False, "kick": True, "msg": "Phát hiện sửa đổi dữ liệu! Thiết bị của bạn đã bị chặn."}), 403
 
-    if not db:
-        return jsonify({"status": False, "msg": "Lỗi DB"}), 500
-
-    ok_auth, _, auth_err = verify_vip_free_access(
-        vip_key, hwid, game_id, check_md5=True,
-        pak_md5=pak_md5, pak_name=pak_name, pak_hashes_str=pak_hashes
-    )
+    ok_auth, auth_msg, should_kick = verify_client_key_hwid(vip_key, hwid, game_id, use_cache=False)
     if not ok_auth:
-        send_admin_notify(
-            f"🚫 *CHẶN /send_feedback KHÔNG HỢP LỆ* 🚫\n"
-            f"🔑 *Key:* `{_safe_tg_val(vip_key)}`\n"
-            f"📱 *HWID:* `{_safe_tg_val(hwid)}`\n"
-            f"⚠️ *Lý do:* {_safe_tg_val(auth_err)}"
-        )
-        return jsonify({"status": False, "kick": True, "err": "ERR_AUTH", "msg": auth_err}), 403
+        return jsonify({"status": False, "kick": should_kick, "msg": auth_msg}), 403
 
     current_time = time.time()
     if hwid in LAST_FEEDBACK_TIME:
         time_passed = current_time - LAST_FEEDBACK_TIME[hwid]
         if time_passed < COOLDOWN_SECONDS:
             try:
-                auto_block_hwid(hwid, "Hệ Thống (Spam API Feedback)")
+                if hwid:
+                    db.collection('blocked_models').document(hwid).set({
+                        "creator_id": "AUTO_BAN",
+                        "creator": "Hệ Thống (Spam API Feedback)",
+                        "created_at": firestore.SERVER_TIMESTAMP
+                    })
+                
                 notify_msg = (
                     f"🚫 *CHẶN THIẾT BỊ SPAM FEEDBACK* 🚫\n"
-                    f"🔑 *Key đang dùng:* `{_safe_tg_val(vip_key)}`\n"
-                    f"📱 *HWID bị chặn:* `{_safe_tg_val(hwid)}` (Đã đưa vào Blacklist)\n"
+                    f"🔑 *Key đang dùng:* `{vip_key}`\n"
+                    f"📱 *HWID bị chặn:* `{hwid}` (Đã đưa vào Blacklist)\n"
                     f"⚠️ *Lý do:* Cố tình dùng Tool Spam gửi ảnh liên tục."
                 )
+                
                 use_token = FEEDBACK_BOT_TOKEN if FEEDBACK_BOT_TOKEN else BOT_TOKEN
                 noti_url = f"https://api.telegram.org/bot{use_token}/sendMessage"
+                
                 requests.post(noti_url, data={
                     "chat_id": REAL_ADMIN_ID,
                     "text": notify_msg,
@@ -2448,7 +1543,8 @@ def send_top1():
                 })
             except Exception:
                 pass
-            return jsonify({"status": False, "kick": True, "err": "ERR_SPAM", "msg": "Phát hiện Spam! Thiết bị của bạn đã bị chặn."}), 429
+                
+            return jsonify({"status": False, "kick": True, "msg": "Phát hiện Spam! Thiết bị của bạn đã bị chặn."}), 429
 
     LAST_FEEDBACK_TIME[hwid] = current_time
 
@@ -2492,8 +1588,11 @@ def send_top1():
         r_json = r_tg.json()
         
         if r_tg.status_code == 200 and r_json.get('ok'):
-            ack_sig = _ak_hmac_hex(f"FB_ACK|{vip_key}|{hwid}|{ts}")
-            return jsonify({"status": True, "msg": "Đã gửi vào Group VIP!", "ack_sig": ack_sig})
+            return jsonify({
+                "status": True,
+                "msg": "Đã gửi vào Group VIP!",
+                "sig": ak_sign("FEEDBACK_RSP", nonce, vip_key, hwid, "OK")
+            })
         else:
             err_desc = r_json.get('description', 'Unknown Error')
             return jsonify({"status": False, "msg": f"Lỗi Telegram: {err_desc}"}), 500
@@ -2507,74 +1606,45 @@ MATCH_SESSIONS = {}
 
 @server.route('/match_radar', methods=['POST'])
 def match_radar():
-    match_id = request.form.get('match_id', '').strip()
-    uid = request.form.get('uid', '').strip()
-    status = request.form.get('status', 'alive').strip()
-    vip_key = request.form.get('vip_key', '').strip()
-    hwid = request.form.get('hwid', '').strip()
-    game_id = request.form.get('game_id', 'luavip').strip().lower()
-    pak_md5 = request.form.get('pak_md5', '').strip()
-    pak_name = request.form.get('pak_name', '').strip()
-    pak_hashes = request.form.get('pak_hashes', '').strip()
-    ts = request.form.get('ts', '').strip()
-    sig = request.form.get('sig', '').strip()
+    data_json = request.get_json(silent=True) or {}
+    match_id = (request.form.get('match_id') or data_json.get('match_id') or '').strip()
+    uid = (request.form.get('uid') or data_json.get('uid') or '').strip()
+    status = (request.form.get('status') or data_json.get('status') or 'alive').strip()
+    client_key = (request.form.get('vip_key') or request.form.get('key') or data_json.get('vip_key') or data_json.get('key') or '').strip()
+    client_hwid = (request.form.get('hwid') or data_json.get('hwid') or '').strip()
+    game_id = (request.form.get('game_id') or data_json.get('game_id') or 'luavip').strip().lower()
+    nonce = (request.form.get('nonce') or data_json.get('nonce') or '').strip()
+    sig = (request.form.get('sig') or data_json.get('sig') or '').strip()
 
-    sec_cfg = get_security_config()
-    ok_ua, ua_err_resp = _check_client_ua(request, sec_cfg, "/match_radar", vip_key, hwid, game_id)
-    if not ok_ua:
-        return ua_err_resp
+    if not client_key or not client_hwid or client_hwid.upper() == 'UNKNOWN':
+        return jsonify({"status": False, "kick": True, "msg": "Thiếu KEY hoặc HWID!"}), 403
 
-    if not vip_key or not hwid or not ts or not sig:
-        send_admin_notify(
-            f"🚨 *CHẶN /match_radar THIẾU KEY/HWID/SIG* 🚨\n"
-            f"🔑 *Key:* `{_safe_tg_val(vip_key)}`\n"
-            f"📱 *HWID:* `{_safe_tg_val(hwid)}`"
-        )
-        return jsonify({"status": False, "kick": True, "err": "ERR_AUTH", "msg": "Thiếu Key, HWID hoặc chữ ký Radar!"}), 403
+    if not nonce or not sig or sig != ak_sign("RADAR_REQ", nonce, client_key, client_hwid, f"{match_id}|{uid}|{status}"):
+        return jsonify({"status": False, "kick": True, "msg": "Chữ ký Radar không hợp lệ!"}), 403
 
-    expected_sig = _ak_hmac_hex(f"RADAR_REQ|{vip_key}|{hwid}|{match_id}|{uid}|{pak_md5}|{ts}")
-    if not hmac.compare_digest(sig.lower(), expected_sig):
-        send_admin_notify(
-            f"🚨 *GIẢ MẠO CHỮ KÝ /match_radar* 🚨\n"
-            f"🔑 *Key:* `{_safe_tg_val(vip_key)}`\n"
-            f"📱 *HWID:* `{_safe_tg_val(hwid)}`"
-        )
-        return jsonify({"status": False, "kick": True, "err": "ERR_AUTH", "msg": "Sai chữ ký bảo mật Radar!"}), 403
-
-    ok_auth, _, auth_err = verify_vip_free_access(
-        vip_key, hwid, game_id, check_md5=True,
-        pak_md5=pak_md5, pak_name=pak_name, pak_hashes_str=pak_hashes
-    )
+    ok_auth, auth_msg, should_kick = verify_client_key_hwid(client_key, client_hwid, game_id, use_cache=True)
     if not ok_auth:
-        send_admin_notify(
-            f"🚫 *CHẶN /match_radar TRÁI PHÉP* 🚫\n"
-            f"🔑 *Key:* `{_safe_tg_val(vip_key)}`\n"
-            f"📱 *HWID:* `{_safe_tg_val(hwid)}`\n"
-            f"⚠️ *Lý do:* {_safe_tg_val(auth_err)}"
-        )
-        return jsonify({"status": False, "kick": True, "err": "ERR_AUTH", "msg": auth_err}), 403
-
-    ack_sig = _ak_hmac_hex(f"RADAR_ACK|{match_id}|{uid}|{vip_key}|{hwid}|{ts}")
+        return jsonify({"status": False, "kick": should_kick, "msg": auth_msg}), 403
 
     if not match_id or not uid or match_id == "LOBBY":
-        return jsonify({"status": False, "ack_sig": ack_sig})
+        return jsonify({"status": False})
 
     now = time.time()
 
     if match_id not in MATCH_SESSIONS:
         MATCH_SESSIONS[match_id] = {}
 
-    if status == "left":
-        MATCH_SESSIONS[match_id].pop(uid, None)
-    elif uid not in MATCH_SESSIONS[match_id]:
+    if uid not in MATCH_SESSIONS[match_id]:
         MATCH_SESSIONS[match_id][uid] = {"status": status, "last_ping": now, "notified_death": False}
     else:
         MATCH_SESSIONS[match_id][uid]["last_ping"] = now
-        if status == "dead" and MATCH_SESSIONS[match_id][uid]["status"] == "alive":
-            MATCH_SESSIONS[match_id][uid]["status"] = "dead"
+        if status in ("dead", "left") and MATCH_SESSIONS[match_id][uid]["status"] == "alive":
+            MATCH_SESSIONS[match_id][uid]["status"] = status
             MATCH_SESSIONS[match_id][uid]["notified_death"] = False
 
     alive_count = 0
+    other_alive = 0
+    other_dead = 0
     new_deaths = 0
     uids_to_remove = []
     mod_uids_list = []
@@ -2586,9 +1656,14 @@ def match_radar():
             mod_uids_list.append(str(p_uid))
             if p_data["status"] == "alive":
                 alive_count += 1
-            elif p_data["status"] == "dead" and not p_data["notified_death"]:
-                new_deaths += 1
-                p_data["notified_death"] = True
+                if str(p_uid) != uid:
+                    other_alive += 1
+            elif p_data["status"] == "dead":
+                if str(p_uid) != uid:
+                    other_dead += 1
+                if not p_data["notified_death"]:
+                    new_deaths += 1
+                    p_data["notified_death"] = True
 
     for p_uid in uids_to_remove:
         del MATCH_SESSIONS[match_id][p_uid]
@@ -2601,9 +1676,11 @@ def match_radar():
     return jsonify({
         "status": True,
         "alive_count": alive_count,
+        "other_alive": other_alive,
+        "other_dead": other_dead,
         "new_deaths": new_deaths,
         "mod_uids": mod_uids_string,
-        "ack_sig": ack_sig
+        "sig": ak_sign("RADAR_RSP", nonce, client_key, client_hwid, mod_uids_string)
     })
 
 # ===============================================================
